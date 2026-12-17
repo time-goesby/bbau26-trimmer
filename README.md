@@ -74,8 +74,14 @@ python trimmer.py "D:\path\to\catchup_folder" --identify-speakers --merge 60 --f
 *(Output merged episodes are saved to `bb/`, with synced `.srt` files alongside them.)*
 
 ## Optional Live Stream Capture (`stream_parser.py`)
+Live-edge capture works with stock `yt-dlp`. To use DVR range capture (`--live-from-start` with `--from-start-duration` / `--to-end-duration`, 7-day DVR probing, and dual-pipe video/audio sync), apply `patches/yt-dlp-dvr.patch` (diffed against `yt-dlp==2026.11.23`) to your virtual environment's `yt-dlp` package:
 
-To capture directly from a YouTube live stream instead of local files:
+```bash
+pip install yt-dlp==2026.11.23
+python -c "import pathlib, subprocess, yt_dlp; sp = pathlib.Path(yt_dlp.__file__).resolve().parent.parent; subprocess.run(['git', 'apply', '--ignore-whitespace', str(pathlib.Path('patches/yt-dlp-dvr.patch').resolve())], cwd=sp, check=True)"
+```
+
+To capture directly from a YouTube live stream instead of local files: 
 
 ```bash
 python stream_parser.py --url "https://www.youtube.com/watch?v=STREAM_ID" --no-mute --identify-speakers --merge 60
