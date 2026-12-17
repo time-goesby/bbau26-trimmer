@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+
+# Media & pipeline outputs
+segments/
+bb/
+burned/
+output/
+*.mp4
+*.mkv
+*.ts
+*.m4a
+*.mp3
+*.wav
+*.srt
+*.vtt
+*.log
+
+# Local voiceprint audio & personal batch scripts
+voice/**/*.wav
+*.bat
+
+# State & OS files
+.backlog_imported.json
+*.bak
+.DS_Store
+Thumbs.db

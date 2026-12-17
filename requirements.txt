@@ -1,0 +1,4 @@
+faster-whisper>=1.0.3
+wespeaker>=1.0.0
+numpy>=1.26.0,<2.0.0
+yt-dlp>=2024.10.0
