@@ -65,8 +65,8 @@ python trimmer.py "D:\path\to\catchup_folder" --no-mute --cut-actor "Housemate1,
 python trimmer.py "D:\path\to\catchup_folder" --no-mute --keep-actor "Housemate1" --speaker-min-sim 0.45 --speaker-margin 0.04 --merge 60 --flush-merge
 ```
 
-### 4. Uncut archive mode (keep full video, tag `[PRODUCTION MUTE]` & speakers in `.srt`)
-Omit `--no-mute`:
+### 4. Keep live muted housemates (still cuts fishcam, laundry cam & ads)
+Omit `--no-mute` to preserve live muted housemate footage (tagged `[PRODUCTION MUTE]` in `.srt`) while still removing filler cameras and ad breaks:
 ```bash
 python trimmer.py "D:\path\to\catchup_folder" --identify-speakers --merge 60 --flush-merge
 ```
@@ -99,7 +99,7 @@ Pre-enrolled BBAU 26 cast profiles included in `voice/`:
 | Flag | Description |
 |---|---|
 | `input_path` / `--backlog-dir` | Folder of recorded catchup files (or a single `.mp4`/`.mkv`/`.ts` file). |
-| `--no-mute` | Cut production mutes, ad breaks, and filler cameras out of the video and remap subtitles (omit to keep uncut with `[PRODUCTION MUTE]` markers). |
+| `--no-mute` | Cut production mutes, ad breaks, and filler cameras out of the video and remap subtitles (omit to keep live muted housemates tagged `[PRODUCTION MUTE]` while still cutting filler cameras and ads). |
 | `--identify-speakers` | Enable WeSpeaker speaker labeling on transcribed `.srt` cues (auto-enabled with `--cut-actor` or `--keep-actor`). |
 | `--cut-actor "A,B"` | Comma-separated housemate names to cut from output video and `.srt`. |
 | `--keep-actor "A,B"` | Comma-separated housemate names to keep (cuts everyone else). |
