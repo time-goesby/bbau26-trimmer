@@ -34,6 +34,12 @@ AD_TRIM_DIR = CHUNK_DIR / "ad_trim"
 ACTOR_TRIM_DIR = CHUNK_DIR / "actor_trim"
 MERGED_DIR = BASE_DIR / "bb"
 
+
+def ensure_runtime_dirs() -> None:
+    """Creates working directories lazily at runtime instead of on module import."""
+    for folder in (CHUNK_DIR, MUTE_DIR, TRIM_DIR, BURNED_DIR, AD_TRIM_DIR, ACTOR_TRIM_DIR, MERGED_DIR):
+        folder.mkdir(parents=True, exist_ok=True)
+
 CHUNK_NAME_REGEX = re.compile(r"^chunk_(\d{8}_\d{6})\.mp4$")
 SRT_TIME_RE = re.compile(
     r"(\d{2}):(\d{2}):(\d{2}),(\d{3})\s*-->\s*(\d{2}):(\d{2}):(\d{2}),(\d{3})"
@@ -159,7 +165,8 @@ def format_srt_time(seconds: float) -> str:
 
 def escape_ffmpeg_filter_path(path: Path) -> str:
     s = path.resolve().as_posix()
-    return s.replace(":", "\\:").replace("'", "\\'")
+    # 2-level FFmpeg filtergraph escaping for subtitles='<escaped>':
+    return s.replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'\\''")
 
 
 def escape_concat_path(path: Path) -> str:
@@ -237,7 +244,6 @@ def _cache_put(cache: dict, key: tuple, value, max_entries: int = 512):
     if max_entries <= 0:
         return
     cache[key] = value
-    #if len(cache) > max_entries: oldest_key = next(iter(cache))
     while len(cache) > max_entries:
         cache.pop(next(iter(cache)))
 

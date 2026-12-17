@@ -24,6 +24,34 @@ BB_PA_RE = re.compile(
     r"microphone|to the bedroom|to the garden|change your batter)\b",
     re.I,
 )
+_BAT_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]+")
+_BAT_METACHAR_RE = re.compile(r"[&|<>^!]")
+
+
+def _sanitize_bat_arg(
+    value: str,
+    *,
+    strip_metachars: bool = True,
+    max_len: int | None = None,
+) -> str:
+    """Flattens whitespace/newlines, neutralizes quotes/%, and strips cmd.exe metacharacters."""
+    cleaned = _BAT_CONTROL_RE.sub(" ", str(value))
+    cleaned = " ".join(cleaned.split())
+    cleaned = cleaned.replace('"', "'")
+    if strip_metachars:
+        cleaned = _BAT_METACHAR_RE.sub(" ", cleaned)
+        cleaned = " ".join(cleaned.split())
+    if max_len is not None:
+        cleaned = cleaned[:max_len].rstrip()
+    if not re.fullmatch(r"[A-Za-z]:\\", cleaned):
+        cleaned = cleaned.rstrip("\\")
+    return cleaned.replace("%", "%%")
+
+
+def _sanitize_bat_rem(value: str) -> str:
+    """Flattens control chars/newlines and neutralizes % and line-continuing ^ in rem comments."""
+    cleaned = _BAT_CONTROL_RE.sub(" ", str(value))
+    return " ".join(cleaned.split()).replace("%", "%%").rstrip("^").rstrip()
 
 
 @dataclass
@@ -544,11 +572,12 @@ def main() -> int:
             pcm_cache[mp4] = (pcm, _chunk_noise_floor_db(pcm))
         return pcm_cache[mp4]
 
+    safe_vp = _sanitize_bat_arg(str(args.voiceprints_dir), strip_metachars=False)
     bat_lines = [
         "@echo off",
         "setlocal",
-        f'set "VP={args.voiceprints_dir}"',
-        'set "CLI=python speakers_cli.py --device cpu --voiceprints-dir "%VP%""',
+        f'set "VP={safe_vp}"',
+        'set "CLI=python speakers_cli.py --device cpu"',
         "",
     ]
 
@@ -629,11 +658,14 @@ def main() -> int:
                 break
 
         print(f"\n=== {display} ({len(final)} clean / {len(pool)} audited, {len(rejected)} rejected) ===", flush=True)
-        bat_lines.append(f"rem === {display} ===")
+        bat_lines.append(f"rem === {_sanitize_bat_rem(display)} ===")
+        safe_display_bat = _sanitize_bat_arg(display, strip_metachars=True)
         for item in final:
             r = item.raw
             dur = r.end - r.start
-            safe_txt = r.text.replace('"', "'")
+            safe_txt = " ".join(_BAT_CONTROL_RE.sub(" ", r.text).split()).replace('"', "'")
+            safe_mp4_bat = _sanitize_bat_arg(r.mp4_path.name, strip_metachars=False)
+            safe_txt_bat = _sanitize_bat_arg(r.text, strip_metachars=True, max_len=120)
             print(
                 f"  [{r.tag:<7} full={item.full_sim:.3f} minSim={item.min_target_sim:.3f} "
                 f"margin={item.min_margin:+.3f}({item.worst_rival}) cons={item.internal_consist:.3f} "
@@ -647,10 +679,10 @@ def main() -> int:
             )
             print(f"    {cmd}")
             bat_lines.append(
-                f'rem {r.mp4_path.name} {r.start:.2f}-{r.end:.2f}s (full={item.full_sim:.3f}, minSim={item.min_target_sim:.3f}, cons={item.internal_consist:.3f})'
+                f"rem {_sanitize_bat_rem(r.mp4_path.name)} {r.start:.2f}-{r.end:.2f}s (full={item.full_sim:.3f}, minSim={item.min_target_sim:.3f}, cons={item.internal_consist:.3f})"
             )
             bat_lines.append(
-                f'%CLI% enroll "{r.mp4_path.name}" "{display}" {r.start:.2f} {r.end:.2f} --text "{safe_txt[:120]}"'
+                f'%CLI% --voiceprints-dir "%VP%" enroll "{safe_mp4_bat}" "{safe_display_bat}" {r.start:.2f} {r.end:.2f} --text "{safe_txt_bat}"'
             )
         bat_lines.append("")
 
@@ -660,7 +692,7 @@ def main() -> int:
                 print(f"     {r.mp4_path.name} {r.start:.2f}-{r.end:.2f}s  [{why}]  {r.text[:65]}")
 
     if args.write_bat:
-        bat_lines.append("%CLI% list")
+        bat_lines.append('%CLI% --voiceprints-dir "%VP%" list')
         Path(args.write_bat).write_text("\n".join(bat_lines) + "\n", encoding="utf-8")
         print(f"\n[Saved] Wrote enrollment batch to {args.write_bat} (spot-check before running).")
 

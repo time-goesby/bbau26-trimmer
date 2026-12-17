@@ -7,7 +7,6 @@ import re
 import shutil
 import statistics
 import subprocess
-import sys
 from collections import defaultdict
 from datetime import timedelta
 from pathlib import Path
@@ -254,7 +253,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
             f for f in CHUNK_DIR.glob("chunk_*.mp4")
             if CHUNK_NAME_REGEX.match(f.name) and f.with_suffix(".json").exists()
         )
-        targets = all_chunks[-args.last :]
+        targets = all_chunks[-args.last :] if args.last > 0 else []
 
     if not targets:
         raise SystemExit("No matching chunks found to verify.")
@@ -394,7 +393,8 @@ def cmd_audit(args: argparse.Namespace) -> int:
     json_files = sorted(
         f for f in CHUNK_DIR.glob("chunk_*.json")
         if CHUNK_NAME_REGEX.match(f"{f.stem}.mp4")
-    )[-args.last :]
+    )
+    json_files = json_files[-args.last :] if args.last > 0 else []
     if not json_files:
         print("No chunk sidecars found in segments/.")
         return 0

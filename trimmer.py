@@ -55,7 +55,7 @@ from media_utils import (  # type: ignore[import-not-found]
     parse_chunk_start_dt,
     format_srt_time,
     escape_ffmpeg_filter_path,
-    escape_concat_path,
+    ensure_runtime_dirs,
     batch_specs_copy_compatible,
     run_managed_subprocess,
     probe_media_duration_cached,
@@ -78,13 +78,6 @@ from speaker_id import (  # type: ignore[import-not-found]
     slugify_actor,
 )
 
-CHUNK_DIR.mkdir(exist_ok=True)
-MUTE_DIR.mkdir(exist_ok=True)
-TRIM_DIR.mkdir(exist_ok=True)
-BURNED_DIR.mkdir(exist_ok=True)
-AD_TRIM_DIR.mkdir(exist_ok=True)
-ACTOR_TRIM_DIR.mkdir(exist_ok=True)
-MERGED_DIR.mkdir(exist_ok=True)
 
 SWEAR_REGEX = re.compile(
     r"\b(fuck\w*|shit\w*|bullshit|asshole|arse\w*|bloody|cunt\w*|bitch\w*|bastard\w*|dick\w*|piss\w*|prick\w*|wank\w*)\b",
@@ -105,6 +98,7 @@ SILENCE_BRIDGE_GAP_SECONDS = 0.35  # Bridge brief clicks/pops/rustles (use 0.15 
 MUTE_SINGLE_CUT_SECONDS = 15.0
 MUTE_MULTI_MIN_GAP_SECONDS = 10.0
 MUTE_MULTI_TOTAL_SECONDS = 30.0
+NO_MUTE_MIN_SILENCE_SECONDS = 4.0
 MIN_KEPT_AUDIO_SECONDS = 2.0
 KEEP_SPEECH_PAD_SECONDS = 0.30
 MIN_REMAPPED_CUE_SECONDS = 0.40
@@ -154,6 +148,10 @@ _NORMALIZED_AD_PHRASES = [_normalize_ad_text(p) for p in AD_PHRASES]
 
 AD_LEADIN_PHRASES = [
     "this is big brother",
+    "watch it live",
+    "watch it",
+    "big brother is on",
+    "big brother's on",
 ]
 _NORMALIZED_AD_LEADIN_PHRASES = [_normalize_ad_text(p) for p in AD_LEADIN_PHRASES]
 
@@ -261,8 +259,6 @@ def detect_filler_cam_intervals(
     60th-percentile pixel error so moving fish/bubbles are ignored.
     Returns `(filler_intervals, has_templates)`.
     """
-    if pipeline_flags.no_mute:
-        return [], False
     templates = _load_filler_templates()
     if not templates or _np is None:
         return [], False
@@ -348,12 +344,13 @@ def _filter_filler_cuts_for_silences(
     filler_intervals: list[tuple[float, float, float]],
     silences: list[tuple[float, float, float]],
     non_ad_transcripts: list[dict],
+    require_silence: bool = True,
 ) -> list[tuple[float, float, float]]:
     """
     Keeps filler-cam spans that coincide with muted audio and clamps edges away from
     any adjacent spoken cues so 1-fps quantization never clips a first or last word.
     """
-    if not filler_intervals or not silences:
+    if not filler_intervals or (require_silence and not silences):
         return []
 
     speech_spans = [
@@ -364,12 +361,13 @@ def _filter_filler_cuts_for_silences(
 
     cuts: list[tuple[float, float, float]] = []
     for f_start, f_end, _ in filler_intervals:
-        overlaps_silence = any(
-            f_start <= (s_end + 1.5) and f_end >= (s_start - 1.5)
-            for s_start, s_end, _ in silences
-        )
-        if not overlaps_silence:
-            continue
+        if require_silence:
+            overlaps_silence = any(
+                f_start <= (s_end + 1.5) and f_end >= (s_start - 1.5)
+                for s_start, s_end, _ in silences
+            )
+            if not overlaps_silence:
+                continue
 
         a, b = f_start, f_end
         for sp_s, sp_e in speech_spans:
@@ -425,6 +423,21 @@ def _find_ad_cue_indices(transcripts: list[dict]) -> set[int]:
             ):
                 matched.add(i)
                 matched.add(i + 1)
+        if i + 2 < len(norms):
+            n1, n2 = norms[i + 1], norms[i + 2]
+            pair01 = f"{norm} {n1}".strip()
+            pair12 = f"{n1} {n2}".strip()
+            triple = f"{norm} {n1} {n2}".strip()
+            if any(
+                phrase in triple
+                and phrase not in norm
+                and phrase not in n1
+                and phrase not in n2
+                and phrase not in pair01
+                and phrase not in pair12
+                for phrase in _NORMALIZED_AD_PHRASES
+            ):
+                matched.update((i, i + 1, i + 2))
 
     # Absorb promo lead-ins ("This is Big Brother.") ONLY when right before a matched ad cue
     changed = True
@@ -433,7 +446,10 @@ def _find_ad_cue_indices(transcripts: list[dict]) -> set[int]:
         for i, norm in enumerate(norms):
             if i in matched or (i + 1) not in matched:
                 continue
-            if any(p in norm for p in _NORMALIZED_AD_LEADIN_PHRASES):
+            if any(
+                (norm == p or norm.endswith(f" {p}")) if len(p.split()) <= 2 else (p in norm)
+                for p in _NORMALIZED_AD_LEADIN_PHRASES
+            ):
                 gap = float(transcripts[i + 1].get("start", 0.0)) - float(transcripts[i].get("end", 0.0))
                 if gap <= AD_LEADIN_MAX_GAP_SECONDS:
                     matched.add(i)
@@ -1801,7 +1817,9 @@ def analyze_chunk_audio(
             else:
                 merged_intervals.append((round(s_start, 3), round(s_end, 3), round(s_end - s_start, 3)))
         intervals = [span for span in merged_intervals if span[2] >= min_dur]
-    
+    else:
+        merged_intervals = []
+
     if rms_values_db:
         sorted_rms = sorted(rms_values_db)
         p90_idx = min(len(sorted_rms) - 1, int(math.ceil(0.90 * len(sorted_rms))) - 1)
@@ -1811,6 +1829,7 @@ def analyze_chunk_audio(
 
     return {
         "silences": intervals,
+        "all_silences": merged_intervals,
         "rms_p90_db": rms_p90_db,
         "active_sec": active_sec,
         "rms_windows": len(rms_values_db),
@@ -1924,7 +1943,7 @@ def should_trim_mute_intervals(silences: list[tuple[float, float, float]]) -> tu
     """
     Returns (True, reason) if:
     - Rule A: Any single continuous silence interval has dur >= 15.0s, OR
-    - Rule B: Continuous silence intervals with dur >= 5.0s sum to >= 25.0s.
+    - Rule B: Continuous silence intervals with dur >= 10.0s sum to >= 30.0s.
     """
     if not silences:
         return False, ""
@@ -2101,7 +2120,7 @@ def build_trimmed_sound_clip(
 
 def burn_chunk(mp4_path: Path, srt_path: Path, out_mp4: Path, cq: int = 21, preset: str = "p1") -> bool:
     """Burns .srt subtitles into an MP4 chunk using low-VRAM Pascal NVENC with 1s IDR keyframes."""
-    BURNED_DIR.mkdir(exist_ok=True)
+    BURNED_DIR.mkdir(parents=True, exist_ok=True)
     tmp_mp4 = out_mp4.with_name(f"{out_mp4.stem}.tmp.mp4")
 
     cmd = [
@@ -2389,7 +2408,7 @@ def archive_relocated_chunk(
     json_path = CHUNK_DIR / f"{stem}.json"
 
     print(f"[Processor] Matched {reason} for {target_chunk.name}. Relocating to {target_dir.name}/ & updating state to {new_state}...")
-    target_dir.mkdir(exist_ok=True)
+    target_dir.mkdir(parents=True, exist_ok=True)
     with state_lock:
         stats["active_state"] = new_state
         stats["cam_events"] += 1
@@ -2749,21 +2768,28 @@ def process_chunk(target_chunk: Path, is_reprocess: bool = False):
             fallback_state = (
                 "AD BREAK / CARD"
                 if has_ads
-                else ("ACTOR_CUT" if pure_actor_cut else ("MUTE" if pipeline_flags.no_mute else "FISH_CAM"))
+                else ("ACTOR_CUT" if pure_actor_cut else ("MUTE" if (pipeline_flags.no_mute or active_keep_actors) else "FISH_CAM"))
             )
             keep_sidecars = has_ads or has_extra
 
-            if precomputed_filler is not None:
+            if pipeline_flags.no_mute or active_keep_actors:
+                filler_intervals, has_templates = [], False
+            elif precomputed_filler is not None:
                 filler_intervals, has_templates = precomputed_filler
             else:
                 filler_intervals, has_templates = detect_filler_cam_intervals(target_chunk, total_dur=total_dur)
 
             if not has_templates:
+                archive_reason = (
+                    f"{reason_label} (no kept actor)"
+                    if (active_keep_actors and not has_ads and not pure_actor_cut)
+                    else reason_label
+                )
                 archive_relocated_chunk(
                     target_chunk=target_chunk,
                     target_dir=fallback_dir,
                     new_state=fallback_state,
-                    reason=reason_label,
+                    reason=archive_reason,
                     transcripts=(chunk_transcripts if keep_sidecars else []),
                     srt_lines=(srt_lines if keep_sidecars else []),
                 )
@@ -2778,6 +2804,7 @@ def process_chunk(target_chunk: Path, is_reprocess: bool = False):
                     False,
                     last_speaker=tail_spk[0],
                     last_speaker_slug=tail_spk[1],
+                    ended_with_kept=False,
                 )
                 return True
 
@@ -2833,12 +2860,7 @@ def process_chunk(target_chunk: Path, is_reprocess: bool = False):
                 extra_dur = round(sum(d for _, _, d in extra_cut_intervals), 1) if extra_cut_intervals else 0.0
                 filler_dur = round(sum(d for _, _, d in filler_intervals), 1)
                 dest_dir = AD_TRIM_DIR if has_ads else (ACTOR_TRIM_DIR if pure_actor_cut else TRIM_DIR)
-#                dest_dir = (
-#                    AD_TRIM_DIR
-#                    if (has_ads and not has_extra and not filler_intervals)
-#                    else (ACTOR_TRIM_DIR if (pure_actor_cut and not filler_intervals) else (AD_TRIM_DIR if has_ads else (ACTOR_TRIM_DIR if pure_actor_cut else TRIM_DIR)))
-#                )
-                dest_dir.mkdir(exist_ok=True)
+                dest_dir.mkdir(parents=True, exist_ok=True)
                 archive_mp4 = dest_dir / target_chunk.name
                 trimmed_tmp = target_chunk.with_name(f"{target_chunk.stem}.trimmed.mp4")
 
@@ -2932,10 +2954,35 @@ def process_chunk(target_chunk: Path, is_reprocess: bool = False):
             skip_trim_steps = True
             return False
 
-        # 1. Empty transcript / no audio -> classify visually (filler cam vs live production mute)
+        # 1. Empty transcript / no audio -> check untranscribed loud ads before mute/filler routing
         if not chunk_transcripts:
+            if audio_metrics.get("active_sec", 0) >= UNTRANSCRIBED_AD_MIN_ACTIVE_SEC:
+                extra_ad_intervals, extra_ad_cues = detect_untranscribed_ad_gaps(
+                    target_chunk,
+                    [],
+                    [],
+                    chunk_silences,
+                    audio_metrics,
+                    total_dur=total_dur,
+                )
+            else:
+                extra_ad_intervals, extra_ad_cues = [], []
             audio_metrics["audio_16k"] = None
-            if _keep_or_trim_muted_chunk("empty transcript / no audio"):
+            if extra_ad_intervals:
+                ad_intervals = expand_ad_intervals_over_black_frames(
+                    target_chunk,
+                    extra_ad_intervals,
+                    [],
+                    total_dur=total_dur,
+                    ad_transcripts=extra_ad_cues,
+                )
+                ad_dur = round(sum(d for _, _, d in ad_intervals), 1)
+                if _keep_or_trim_muted_chunk(
+                    f"untranscribed ad ({ad_dur:.1f}s) + empty/mute remainder",
+                    ad_cut_intervals=ad_intervals,
+                ):
+                    return
+            elif _keep_or_trim_muted_chunk("empty transcript / no audio"):
                 return
 
         if not skip_trim_steps:
@@ -3164,7 +3211,32 @@ def process_chunk(target_chunk: Path, is_reprocess: bool = False):
             filler_cuts: list[tuple[float, float, float]] = []
             precomputed_filler: tuple[list[tuple[float, float, float]], bool] | None = None
 
-            if chunk_silences:
+            if pipeline_flags.no_mute:
+                mute_parts: list[str] = []
+                no_mute_silences = [
+                    s for s in (audio_metrics.get("all_silences") or chunk_silences)
+                    if s[2] >= NO_MUTE_MIN_SILENCE_SECONDS
+                ]
+                if no_mute_silences:
+                    should_trim_mute = True
+                    mute_parts.append(f"no-mute ({sum(d for _, _, d in no_mute_silences):.1f}s silence)")
+                    cut_intervals.extend(no_mute_silences)
+                filler_intervals, has_templates = detect_filler_cam_intervals(target_chunk, total_dur=total_dur)
+                precomputed_filler = (filler_intervals, has_templates)
+                if has_templates and filler_intervals:
+                    filler_cuts = _filter_filler_cuts_for_silences(
+                        filler_intervals,
+                        no_mute_silences,
+                        non_ad_transcripts,
+                        require_silence=False,
+                    )
+                    if filler_cuts:
+                        should_trim_mute = True
+                        filler_dur = sum(d for _, _, d in filler_cuts)
+                        mute_parts.append(f"filler cam {filler_dur:.1f}s")
+                        cut_intervals.extend(filler_cuts)
+                trim_reason = " + ".join(mute_parts)
+            elif chunk_silences:
                 filler_intervals, has_templates = detect_filler_cam_intervals(target_chunk, total_dur=total_dur)
                 precomputed_filler = (filler_intervals, has_templates)
                 if has_templates:
@@ -3176,10 +3248,6 @@ def process_chunk(target_chunk: Path, is_reprocess: bool = False):
                         filler_dur = sum(d for _, _, d in filler_cuts)
                         trim_reason = f"filler cam {filler_dur:.1f}s"
                         cut_intervals.extend(filler_cuts)
-                elif pipeline_flags.no_mute:
-                    should_trim_mute = True
-                    trim_reason = f"no-mute ({sum(d for _, _, d in chunk_silences):.1f}s silence)"
-                    cut_intervals.extend(chunk_silences)
                 else:
                     should_trim_mute, trim_reason = should_trim_mute_intervals(chunk_silences)
                     if should_trim_mute:
@@ -3362,15 +3430,15 @@ def process_chunk(target_chunk: Path, is_reprocess: bool = False):
 
         # 5. Commit final (or trimmed) chunk sidecars in CHUNK_DIR (segments/)
         with state_lock:
-         if stats["active_state"] in ("FISH_CAM", "AD BREAK / CARD", "MUTE", "ACTOR_CUT"):
-             stats["active_state"] = "LIVE_HOUSE"
-         stats["swear_count"] += new_swears
-         stats["drama_count"] += new_drama
-         for t in chunk_transcripts[-3:]:
-             txt = str(t.get("text", "")).strip()
-             if txt:
-                 recent_transcript_texts.append(txt)
-         stats_snapshot = dict(stats)
+            if stats["active_state"] in ("FISH_CAM", "AD BREAK / CARD", "MUTE", "ACTOR_CUT"):
+                stats["active_state"] = "LIVE_HOUSE"
+            stats["swear_count"] += new_swears
+            stats["drama_count"] += new_drama
+            for t in chunk_transcripts[-3:]:
+                txt = str(t.get("text", "")).strip()
+                if txt:
+                    recent_transcript_texts.append(txt)
+            stats_snapshot = dict(stats)
 
         srt_temp = CHUNK_DIR / f"{stem}.srt.tmp"
         srt_temp.write_text("\n".join(srt_lines), encoding="utf-8")
@@ -3425,6 +3493,7 @@ def process_chunk(target_chunk: Path, is_reprocess: bool = False):
 def load_existing_index():
     """Fast startup pass: indexes existing .json/.srt sidecars, archived counts, and merged-batch state."""
     print("[Startup] Indexing existing segment sidecars...")
+    ensure_runtime_dirs()
 
     existing_keys: set[tuple] = set()
     chunks = sorted([f for f in CHUNK_DIR.glob("chunk_*.mp4") if CHUNK_NAME_REGEX.match(f.name)])
@@ -3592,6 +3661,7 @@ def burner_worker():
                 print(f"[Burner] Saved {out_mp4.name}")
                 with burn_queue_lock:
                     burn_retries.pop(mp4_path.name, None)
+                    queued_burns.discard(mp4_path.name)
                 if pipeline_flags.merge_batch_size is not None:
                     merge_chunk_batch(
                         batch_size=pipeline_flags.merge_batch_size,
@@ -3929,6 +3999,7 @@ def reprocess_chunk_file(
     Restores the original untrimmed chunk (if archived) into CHUNK_DIR and runs a full
     Whisper + Speaker ID + NVENC trim pass synchronously. Used by `speakers_cli.py --reprocess`.
     """
+    ensure_runtime_dirs()
     orig_mp4 = _locate_original_chunk_mp4(chunk_name)
     if orig_mp4 is None:
         raise FileNotFoundError(f"Chunk not found: {chunk_name}")
@@ -4012,6 +4083,7 @@ def run_pipeline(
     if hasattr(signal, "SIGTERM"):
         signal.signal(signal.SIGTERM, _handle_sig)
 
+    ensure_runtime_dirs()
     load_whisper_model()
     load_existing_index()
 

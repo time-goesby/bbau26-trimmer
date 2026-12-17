@@ -527,15 +527,6 @@ def _select_dvr_formats_from_info(info: dict) -> DvrStreamPlan:
         and f.get("acodec") not in (None, "none")
     ]
     if mux_cands:
-        #mux_cands.sort(key=lambda f: (f.get("height") or 0, f.get("tbr") or 0), reverse=True)
-        #mux_choice = mux_cands[0]
-        #mux_proto = str(mux_choice.get("protocol") or "")
-        #mux_ext = str(mux_choice.get("ext") or "")
-        #return DvrStreamPlan(
-        #    dual=False,
-        #    mux_fmt=str(mux_choice["format_id"]),
-        #    needs_adtstoasc=("m3u8" in mux_proto and mux_ext not in ("m4a", "mp4")),
-        #    live_start_dt=live_start_dt,
         mux_cands.sort(
             key=lambda f: (
                 1 if f.get("protocol") == "http_dash_segments_generator" else 0,
@@ -547,9 +538,8 @@ def _select_dvr_formats_from_info(info: dict) -> DvrStreamPlan:
         mux_choice = mux_cands[0]
         mux_proto = str(mux_choice.get("protocol") or "")
         mux_ext = str(mux_choice.get("ext") or "")
-        #    dual=True, vid_fmt="137/136/bv*[ext=mp4]/bv*", aud_fmt="140/ba[ext=m4a]/ba", needs_adtstoasc=False, live_start_dt=live_start_dt
         return DvrStreamPlan(
-            dual=False, 
+            dual=False,
             mux_fmt=str(mux_choice["format_id"]),
             needs_adtstoasc=(
                 "m3u8" in mux_proto
