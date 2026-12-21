@@ -8,6 +8,7 @@ Automated Python/FFmpeg pipeline for Big Brother Australia (2026) live stream ca
 * **GPU transcription:** Uses `faster-whisper` (`large-v3-turbo`) to generate full timestamped `.srt` subtitles.
 * **15-housemate speaker ID:** Ships with pre-built WeSpeaker voiceprints (`voice/`) for the BBAU 26 cast, audited to 100% Leave-One-Out accuracy across 91 solo exemplars.
 * **Housemate filter (`--cut-actor` / `--keep-actor`):** Remove specific housemates or create a highlight reel of only selected housemates with synced `.srt` subtitles.
+* **Overlapping-speech removal (`--cut-overlap`):** Cuts crosstalk where 2+ people speak over each other using CPU ONNX `pyannote/segmentation-3.0`, with a chunk-level chaos ceiling, 4-second minimum solo-island filter, and cue-boundary snapping.
 * **Fast 60-minute merging:** Merges cleaned 1-minute chunks into 60-minute `.mp4` + `.srt` batches using NVIDIA NVENC (`h264_nvenc`).
 * **Optional live capture (`stream_parser.py`):** Side script for capturing directly from a YouTube live stream via `yt-dlp`.
 
@@ -115,6 +116,12 @@ Pre-enrolled BBAU 26 cast profiles included in `voice/`:
 | `--merge N` | Merge cleaned 1-minute chunks into `N`-minute output batches in `bb/`. |
 | `--flush-merge` | Merge any remaining chunks on exit even if under `N` minutes. |
 | `--burn` | Burn `.srt` subtitles directly into the video frames. |
+| `--cut-overlap` | Cut intervals where 2+ people talk over each other (CPU ONNX `pyannote/segmentation-3.0`). |
+| `--overlap-threshold FLOAT` | Overlap probability threshold in `(0.0, 1.0]` (default: `0.50`). |
+| `--overlap-min-sec FLOAT` | Minimum actual simultaneous-speech seconds per cut (default: `0.6`). |
+| `--overlap-gap FLOAT` | Max gap (seconds) to bridge adjacent overlap bursts (default: `2.5`). |
+| `--overlap-min-solo FLOAT` | Absorb surviving solo spans shorter than `N` seconds to avoid choppy jump cuts (default: `4.0`). |
+| `--overlap-max-chunk-ratio FLOAT` | Archive a whole chunk when actual overlap ratio reaches `R` (default: `0.25`; `0` disables). |
 
 ## Notes
 

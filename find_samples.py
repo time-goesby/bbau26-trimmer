@@ -542,6 +542,7 @@ def main() -> int:
     ap.add_argument("--top", type=int, default=6, help="Max verified candidates to print per speaker.")
     ap.add_argument("--max-audit", type=int, default=80, help="Pre-filtered candidates to audio-audit per speaker.")
     ap.add_argument("--show-rejected", action="store_true", help="Show why candidates were rejected.")
+    ap.add_argument("--check-overlap", action="store_true", help="Reject candidates containing overlapping speech via OverlapDetector.")
     ap.add_argument("--write-bat", default=None, help="Optional .bat output path with ready-to-edit enroll commands.")
     args = ap.parse_args()
 
@@ -565,6 +566,11 @@ def main() -> int:
 
     raw_by_speaker = collect_raw_candidates(Path(args.segments_dir), target_names)
     pcm_cache: dict[Path, tuple[np.ndarray, float]] = {}
+    ov_detector = None
+    ov_cache: dict[Path, list[tuple[float, float, float]]] = {}
+    if args.check_overlap:
+        from overlap_detector import OverlapDetector
+        ov_detector = OverlapDetector()
 
     def _get_pcm(mp4: Path) -> tuple[np.ndarray, float]:
         if mp4 not in pcm_cache:
@@ -603,6 +609,27 @@ def main() -> int:
             if dsp_err or dsp is None:
                 rejected.append((cand, dsp_err or "dsp_fail"))
                 continue
+
+            if ov_detector is not None:
+                if cand.mp4_path not in ov_cache:
+                    ov_cache[cand.mp4_path] = ov_detector.detect_overlaps(
+                        pcm,
+                        total_dur=len(pcm) / float(SR),
+                        prob_threshold=0.50,
+                        min_overlap_sec=0.25,
+                        merge_gap_sec=0.5,
+                        pad_before=0.0,
+                        pad_after=0.0,
+                        min_solo_sec=0.0,
+                        max_chunk_ratio=0.0,
+                    )
+                ov_sec = sum(
+                    max(0.0, min(cand.end, oe) - max(cand.start, os_s))
+                    for os_s, oe, _ in ov_cache[cand.mp4_path]
+                )
+                if ov_sec >= 0.25:
+                    rejected.append((cand, f"overlap_speech({ov_sec:.2f}s)"))
+                    continue
 
             emb_stats, emb_err = _audit_subwindows(sid, profiles, pcm, cand, is_bb=is_bb)
             if emb_err or emb_stats is None:

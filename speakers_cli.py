@@ -196,6 +196,12 @@ def cmd_enroll(args: argparse.Namespace) -> int:
             speaker_device=args.device,
             wespeaker_onnx=args.wespeaker_onnx,
             no_mute=args.no_mute,
+            cut_overlap=args.cut_overlap,
+            overlap_min_sec=args.overlap_min_sec,
+            overlap_gap=args.overlap_gap,
+            overlap_threshold=args.overlap_threshold,
+            overlap_min_solo=args.overlap_min_solo,
+            overlap_max_chunk_ratio=args.overlap_max_chunk_ratio,
         )
         print(f"[Reprocess] Done: {media_path.name}")
     return 0
@@ -273,6 +279,11 @@ def cmd_verify(args: argparse.Namespace) -> int:
     ]
     keep_slugs = {slugify_actor(a) for a in keep_actors}
 
+    ov_detector = None
+    if args.cut_overlap:
+        from overlap_detector import OverlapDetector
+        ov_detector = OverlapDetector()
+
     prev_end_dt = None
     prev_spk: str | None = None
     prev_slug: str | None = None
@@ -346,6 +357,20 @@ def cmd_verify(args: argparse.Namespace) -> int:
             )
             cut_total = sum(d for _, _, d in intervals)
             print(f"  -> Would cut {len(cut_idxs)} cue(s) in {len(intervals)} span(s) ({cut_total:.1f}s): {intervals}")
+
+        if ov_detector is not None:
+            ov_cuts = ov_detector.detect_overlaps(
+                audio_16k,
+                total_dur=total_dur,
+                prob_threshold=args.overlap_threshold,
+                min_overlap_sec=args.overlap_min_sec,
+                merge_gap_sec=args.overlap_gap,
+                cues=cues,
+                min_solo_sec=args.overlap_min_solo,
+                max_chunk_ratio=args.overlap_max_chunk_ratio,
+            )
+            ov_total = sum(d for _, _, d in ov_cuts)
+            print(f"  -> Overlap would cut {len(ov_cuts)} span(s) ({ov_total:.1f}s): {ov_cuts}")
 
         if args.write:
             clean_cues = [{k: v for k, v in c.items() if not k.startswith("_")} for c in cues]
@@ -554,6 +579,12 @@ def main(argv: list[str] | None = None) -> int:
     p_enroll.add_argument("--margin", type=float, default=0.03)
     p_enroll.add_argument("--merge-gap", type=float, default=6.0)
     p_enroll.add_argument("--no-mute", action="store_true")
+    p_enroll.add_argument("--cut-overlap", action="store_true")
+    p_enroll.add_argument("--overlap-min-sec", type=float, default=0.6)
+    p_enroll.add_argument("--overlap-gap", type=float, default=2.5)
+    p_enroll.add_argument("--overlap-threshold", type=float, default=0.50)
+    p_enroll.add_argument("--overlap-min-solo", type=float, default=4.0)
+    p_enroll.add_argument("--overlap-max-chunk-ratio", type=float, default=0.25)
     p_enroll.set_defaults(func=cmd_enroll)
 
     p_verify = sub.add_parser("verify", help="Dry-run CPU speaker ID on existing chunk sidecars (no Whisper).")
@@ -567,6 +598,12 @@ def main(argv: list[str] | None = None) -> int:
     p_verify.add_argument("--keep-actor-gap", type=float, default=15.0)
     p_verify.add_argument("--keep-actor-solo", action="store_true")
     p_verify.add_argument("--original", action="store_true", help="Read archived untrimmed MP4/sidecars.")
+    p_verify.add_argument("--cut-overlap", action="store_true", help="Preview overlapped-speech cut intervals via OverlapDetector.")
+    p_verify.add_argument("--overlap-min-sec", type=float, default=0.6)
+    p_verify.add_argument("--overlap-gap", type=float, default=2.5)
+    p_verify.add_argument("--overlap-threshold", type=float, default=0.50)
+    p_verify.add_argument("--overlap-min-solo", type=float, default=4.0)
+    p_verify.add_argument("--overlap-max-chunk-ratio", type=float, default=0.25)
     p_verify.add_argument("--write", action="store_true", help="Overwrite .srt and .json sidecars with updated speaker labels.")
     p_verify.set_defaults(func=cmd_verify)
 

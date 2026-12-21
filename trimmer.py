@@ -77,6 +77,7 @@ from speaker_id import (  # type: ignore[import-not-found]
     format_speaker_srt_text,
     slugify_actor,
 )
+from overlap_detector import OverlapDetector  # type: ignore[import-not-found]
 
 
 SWEAR_REGEX = re.compile(
@@ -1049,10 +1050,17 @@ class PipelineFlags:
     speaker_merge_gap: float = 6.0
     speaker_device: str = "cpu"
     wespeaker_onnx: str | None = None
+    cut_overlap: bool = False
+    overlap_min_sec: float = 0.6
+    overlap_gap: float = 2.5
+    overlap_threshold: float = 0.50
+    overlap_min_solo: float = 4.0
+    overlap_max_chunk_ratio: float = 0.25
 
 
 pipeline_flags = PipelineFlags()
 speaker_identifier = SpeakerIdentifier()
+overlap_detector = OverlapDetector()
 _flags_initialized = False
 _config_notices_emitted = False
 
@@ -1180,6 +1188,47 @@ def add_trimmer_args(parser: argparse.ArgumentParser, include_positional_input: 
         metavar="FILE",
         help="Optional explicit WeSpeaker ONNX model path for CPU ONNX Runtime.",
     )
+    parser.add_argument(
+        "--cut-overlap",
+        dest="cut_overlap",
+        action="store_true",
+        help="Cut intervals where 2+ people talk over each other (CPU ONNX pyannote-segmentation-3.0).",
+    )
+    parser.add_argument(
+        "--overlap-min-sec",
+        dest="overlap_min_sec",
+        type=float,
+        default=0.6,
+        help="Minimum actual overlap duration (seconds) to cut (default: 0.6).",
+    )
+    parser.add_argument(
+        "--overlap-gap",
+        dest="overlap_gap",
+        type=float,
+        default=2.5,
+        help="Max gap (seconds) to bridge adjacent overlap bursts into one cut (default: 2.5).",
+    )
+    parser.add_argument(
+        "--overlap-threshold",
+        dest="overlap_threshold",
+        type=float,
+        default=0.50,
+        help="Overlap probability threshold in (0.0, 1.0] (default: 0.50).",
+    )
+    parser.add_argument(
+        "--overlap-min-solo",
+        dest="overlap_min_solo",
+        type=float,
+        default=4.0,
+        help="Absorb surviving solo islands shorter than this many seconds (default: 4.0).",
+    )
+    parser.add_argument(
+        "--overlap-max-chunk-ratio",
+        dest="overlap_max_chunk_ratio",
+        type=float,
+        default=0.25,
+        help="Archive whole chunk when actual overlap ratio >= R in [0.0, 1.0] (default: 0.25; 0 disables).",
+    )
 
 
 def parse_pipeline_args(
@@ -1259,6 +1308,28 @@ def apply_pipeline_flags(args: argparse.Namespace, emit_notices: bool = False, f
     onnx_arg = getattr(args, "wespeaker_onnx", None)
     pipeline_flags.wespeaker_onnx = onnx_arg.strip() if onnx_arg else None
 
+    overlap_min_sec = float(getattr(args, "overlap_min_sec", 0.6))
+    overlap_gap = float(getattr(args, "overlap_gap", 2.5))
+    overlap_threshold = float(getattr(args, "overlap_threshold", 0.50))
+    overlap_min_solo = float(getattr(args, "overlap_min_solo", 4.0))
+    overlap_max_chunk_ratio = float(getattr(args, "overlap_max_chunk_ratio", 0.25))
+    if overlap_min_sec < 0.0:
+        raise ValueError("--overlap-min-sec must be >= 0.0")
+    if overlap_gap < 0.0:
+        raise ValueError("--overlap-gap must be >= 0.0")
+    if not (0.0 < overlap_threshold <= 1.0):
+        raise ValueError("--overlap-threshold must be in (0.0, 1.0]")
+    if overlap_min_solo < 0.0:
+        raise ValueError("--overlap-min-solo must be >= 0.0")
+    if not (0.0 <= overlap_max_chunk_ratio <= 1.0):
+        raise ValueError("--overlap-max-chunk-ratio must be in [0.0, 1.0]")
+    pipeline_flags.cut_overlap = bool(getattr(args, "cut_overlap", False))
+    pipeline_flags.overlap_min_sec = overlap_min_sec
+    pipeline_flags.overlap_gap = overlap_gap
+    pipeline_flags.overlap_threshold = overlap_threshold
+    pipeline_flags.overlap_min_solo = overlap_min_solo
+    pipeline_flags.overlap_max_chunk_ratio = overlap_max_chunk_ratio
+
     speaker_identifier.configure(
         voiceprints_dir=(
             Path(pipeline_flags.voiceprints_dir)
@@ -1282,6 +1353,14 @@ def _emit_config_notices():
 
     if pipeline_flags.no_mute:
         print("[Config] --no-mute enabled: cutting all muted/filler footage and remapping subtitles.")
+
+    if pipeline_flags.cut_overlap:
+        print(
+            f"[Config] --cut-overlap enabled (min_sec={pipeline_flags.overlap_min_sec:.2f}s, "
+            f"gap={pipeline_flags.overlap_gap:.2f}s, threshold={pipeline_flags.overlap_threshold:.2f}, "
+            f"min_solo={pipeline_flags.overlap_min_solo:.1f}s, "
+            f"chaos_ceiling={pipeline_flags.overlap_max_chunk_ratio * 100:.0f}%)."
+        )
 
     if pipeline_flags.identify_speakers:
         profiles = speaker_identifier.load_profiles()
@@ -2599,6 +2678,12 @@ def process_chunk(target_chunk: Path, is_reprocess: bool = False):
         speaker_min_sim = float(pipeline_flags.speaker_min_sim)
         speaker_margin = float(pipeline_flags.speaker_margin)
         speaker_merge_gap = float(pipeline_flags.speaker_merge_gap)
+        cut_overlap_enabled = bool(pipeline_flags.cut_overlap)
+        overlap_min_sec = float(pipeline_flags.overlap_min_sec)
+        overlap_gap = float(pipeline_flags.overlap_gap)
+        overlap_threshold = float(pipeline_flags.overlap_threshold)
+        overlap_min_solo = float(pipeline_flags.overlap_min_solo)
+        overlap_max_chunk_ratio = float(pipeline_flags.overlap_max_chunk_ratio)
 
     total_dur = _validate_chunk_for_transcription(target_chunk)
     chunk_start_dt = parse_chunk_start_dt(target_chunk)
@@ -2722,6 +2807,7 @@ def process_chunk(target_chunk: Path, is_reprocess: bool = False):
         event_item = None
         ad_intervals: list[tuple[float, float, float]] = []
         actor_cut_intervals: list[tuple[float, float, float]] = []
+        overlap_cut_intervals: list[tuple[float, float, float]] = []
         non_ad_transcripts = list(chunk_transcripts)
         skip_trim_steps = False
         tail_spk: tuple[str | None, str | None] = (None, None)
@@ -2745,12 +2831,13 @@ def process_chunk(target_chunk: Path, is_reprocess: bool = False):
             ad_cut_intervals: list[tuple[float, float, float]] | None = None,
             precomputed_filler: tuple[list[tuple[float, float, float]], bool] | None = None,
             extra_cut_intervals: list[tuple[float, float, float]] | None = None,
+            overlap_cuts: list[tuple[float, float, float]] | None = None,
             tail_spk: tuple[str | None, str | None] = (None, None),
         ) -> bool:
             """
-            Handles empty-transcript, low-RMS/hallucinated, ad+muted, and cut-actor+muted chunks
-            when filler templates exist. Routes pure actor-cut archives to ACTOR_TRIM_DIR (ACTOR_CUT)
-            and preserves >= 4s live muted housemates when filler templates are active.
+            Handles empty-transcript, low-RMS/hallucinated, ad+muted, overlap+muted, and cut-actor+muted
+            chunks when filler templates exist. Routes pure actor-cut archives to ACTOR_TRIM_DIR
+            (ACTOR_CUT) and preserves >= 4s live muted housemates when filler templates are active.
             Returns True if relocated/finished (caller should return), or False if live muted
             housemates were kept/trimmed and should commit in Step 5.
             """
@@ -2758,19 +2845,25 @@ def process_chunk(target_chunk: Path, is_reprocess: bool = False):
 
             has_ads = bool(ad_cut_intervals)
             has_extra = bool(extra_cut_intervals)
-            pure_actor_cut = has_extra and not has_ads
+            has_overlap = bool(overlap_cuts)
+            pure_actor_cut = has_extra and not has_ads and not has_overlap
+            pure_overlap_cut = has_overlap and not has_ads and not has_extra
 
             fallback_dir = (
                 AD_TRIM_DIR
                 if has_ads
-                else (ACTOR_TRIM_DIR if pure_actor_cut else MUTE_DIR)
+                else (ACTOR_TRIM_DIR if pure_actor_cut else (TRIM_DIR if has_overlap else MUTE_DIR))
             )
             fallback_state = (
                 "AD BREAK / CARD"
                 if has_ads
-                else ("ACTOR_CUT" if pure_actor_cut else ("MUTE" if (pipeline_flags.no_mute or active_keep_actors) else "FISH_CAM"))
+                else (
+                    "ACTOR_CUT"
+                    if pure_actor_cut
+                    else ("OVERLAP_CUT" if pure_overlap_cut else ("MUTE" if (pipeline_flags.no_mute or active_keep_actors) else "FISH_CAM"))
+                )
             )
-            keep_sidecars = has_ads or has_extra
+            keep_sidecars = has_ads or has_extra or has_overlap
 
             if pipeline_flags.no_mute or active_keep_actors:
                 filler_intervals, has_templates = [], False
@@ -2782,7 +2875,7 @@ def process_chunk(target_chunk: Path, is_reprocess: bool = False):
             if not has_templates:
                 archive_reason = (
                     f"{reason_label} (no kept actor)"
-                    if (active_keep_actors and not has_ads and not pure_actor_cut)
+                    if (active_keep_actors and not has_ads and not pure_actor_cut and not has_overlap)
                     else reason_label
                 )
                 archive_relocated_chunk(
@@ -2793,8 +2886,8 @@ def process_chunk(target_chunk: Path, is_reprocess: bool = False):
                     transcripts=(chunk_transcripts if keep_sidecars else []),
                     srt_lines=(srt_lines if keep_sidecars else []),
                 )
-                if has_ads or pure_actor_cut:
-                    return_label = "ad break" if has_ads else "actor cut"
+                if has_ads or pure_actor_cut or has_overlap:
+                    return_label = "ad break" if has_ads else ("actor cut" if pure_actor_cut else "overlap cut")
                     _record_state_event(
                         "LIVE_HOUSE",
                         f"[FEED STATE] Returned to LIVE_HOUSE after {return_label} ({target_chunk.name})",
@@ -2813,21 +2906,23 @@ def process_chunk(target_chunk: Path, is_reprocess: bool = False):
                 cut_spans.extend(ad_cut_intervals)
             if extra_cut_intervals:
                 cut_spans.extend(extra_cut_intervals)
+            if overlap_cuts:
+                cut_spans.extend(overlap_cuts)
 
-            # Require each kept span >= 4s on ad/actor+muted chunks so brief slivers don't leak through
-            min_seg_dur = MIN_KEPT_MUTED_HOUSE_SECONDS if (has_ads or has_extra) else MIN_KEPT_AUDIO_SECONDS
+            # Require each kept span >= 4s on ad/actor/overlap+muted chunks so brief slivers don't leak through
+            min_seg_dur = MIN_KEPT_MUTED_HOUSE_SECONDS if (has_ads or has_extra or has_overlap) else MIN_KEPT_AUDIO_SECONDS
             kept_segments = [
                 (a, b) for (a, b) in compute_kept_segments(cut_spans, total_dur)
                 if (b - a) >= min_seg_dur
             ]
             kept_total = sum(b - a for a, b in kept_segments)
 
-            # Whole chunk is filler cam / ad / cut-actor (or only a <4s sliver left) -> relocate untouched
+            # Whole chunk is filler cam / ad / cut-actor / overlap (or only a <4s sliver left) -> relocate untouched
             if kept_total < MIN_KEPT_MUTED_HOUSE_SECONDS:
                 filler_dur = round(sum(d for _, _, d in filler_intervals), 1)
-                if (has_ads or has_extra) and filler_intervals:
+                if (has_ads or has_extra or has_overlap) and filler_intervals:
                     full_reason = f"{reason_label} + {filler_dur:.1f}s filler cam"
-                elif has_ads or has_extra:
+                elif has_ads or has_extra or has_overlap:
                     full_reason = reason_label
                 else:
                     full_reason = f"filler cam ({filler_dur:.1f}s) / {reason_label}"
@@ -2840,8 +2935,8 @@ def process_chunk(target_chunk: Path, is_reprocess: bool = False):
                     transcripts=(chunk_transcripts if keep_sidecars else []),
                     srt_lines=(srt_lines if keep_sidecars else []),
                 )
-                if has_ads or pure_actor_cut:
-                    return_label = "ad break" if has_ads else "actor cut"
+                if has_ads or pure_actor_cut or has_overlap:
+                    return_label = "ad break" if has_ads else ("actor cut" if pure_actor_cut else "overlap cut")
                     _record_state_event(
                         "LIVE_HOUSE",
                         f"[FEED STATE] Returned to LIVE_HOUSE after {return_label} ({target_chunk.name})",
@@ -2854,10 +2949,11 @@ def process_chunk(target_chunk: Path, is_reprocess: bool = False):
                 )
                 return True
 
-            # Trim out ads, cut-actors, and/or filler cam, preserving >=4s live muted housemates in segments/
+            # Trim out ads, cut-actors, overlaps, and/or filler cam, preserving >=4s live muted housemates in segments/
             if cut_spans:
                 ad_dur = round(sum(d for _, _, d in ad_cut_intervals), 1) if ad_cut_intervals else 0.0
                 extra_dur = round(sum(d for _, _, d in extra_cut_intervals), 1) if extra_cut_intervals else 0.0
+                overlap_dur = round(sum(d for _, _, d in overlap_cuts), 1) if overlap_cuts else 0.0
                 filler_dur = round(sum(d for _, _, d in filler_intervals), 1)
                 dest_dir = AD_TRIM_DIR if has_ads else (ACTOR_TRIM_DIR if pure_actor_cut else TRIM_DIR)
                 dest_dir.mkdir(parents=True, exist_ok=True)
@@ -2875,6 +2971,7 @@ def process_chunk(target_chunk: Path, is_reprocess: bool = False):
                             "total_duration": round(total_dur, 3),
                             "ad_intervals": ad_cut_intervals or [],
                             "actor_cut_intervals": extra_cut_intervals or [],
+                            "overlap_cut_intervals": overlap_cuts or [],
                             "silences": chunk_silences,
                             "filler_intervals": filler_intervals,
                             "kept_segments": kept_segments,
@@ -2892,6 +2989,9 @@ def process_chunk(target_chunk: Path, is_reprocess: bool = False):
                     if extra_dur > 0:
                         parts_desc.append(f"{extra_dur:.1f}s cut-actor")
                         tag_parts.append("ACTOR")
+                    if overlap_dur > 0:
+                        parts_desc.append(f"{overlap_dur:.1f}s overlap")
+                        tag_parts.append("OVERLAP")
                     if filler_dur > 0:
                         parts_desc.append(f"{filler_dur:.1f}s filler cam")
                         tag_parts.append("FILLER")
@@ -2904,8 +3004,8 @@ def process_chunk(target_chunk: Path, is_reprocess: bool = False):
                     print(f"[Processor] {event_item['text']}")
                 else:
                     trimmed_tmp.unlink(missing_ok=True)
-                    if has_ads or has_extra:
-                        # Don't leave untrimmed ad or cut-actor footage in segments/ if NVENC trim failed
+                    if has_ads or has_extra or has_overlap:
+                        # Don't leave untrimmed ad, overlap, or cut-actor footage in segments/ if NVENC trim failed
                         srt_path.unlink(missing_ok=True)
                         json_path.unlink(missing_ok=True)
                         (dest_dir / f"{stem}.json").write_text(
@@ -2914,6 +3014,7 @@ def process_chunk(target_chunk: Path, is_reprocess: bool = False):
                                 "total_duration": round(total_dur, 3),
                                 "ad_intervals": ad_cut_intervals or [],
                                 "actor_cut_intervals": extra_cut_intervals or [],
+                                "overlap_cut_intervals": overlap_cuts or [],
                                 "silences": chunk_silences,
                                 "filler_intervals": filler_intervals,
                                 "transcripts": _clean_transcripts_for_json(chunk_transcripts),
@@ -2924,7 +3025,7 @@ def process_chunk(target_chunk: Path, is_reprocess: bool = False):
                         with state_lock:
                             processed_chunks.add(target_chunk.name)
                             chunk_retries.pop(target_chunk.name, None)
-                        return_label = "ad archive" if has_ads else "actor-cut archive"
+                        return_label = "ad archive" if has_ads else ("actor-cut archive" if pure_actor_cut else "overlap archive")
                         _record_state_event(
                             "LIVE_HOUSE",
                             f"[FEED STATE] Returned to LIVE_HOUSE after {return_label} ({target_chunk.name})",
@@ -3055,14 +3156,14 @@ def process_chunk(target_chunk: Path, is_reprocess: bool = False):
                     elif _keep_or_trim_muted_chunk(dead_reason):
                         return
 
-        # 4. Speaker ID + single-pass combined Ad + Actor + Filler-Cam/Mute trim
+        # 4. Speaker ID + Overlap detection + single-pass combined Ad + Actor + Overlap + Filler-Cam/Mute trim
         if not skip_trim_steps:
+            step4_audio_16k = audio_metrics.get("audio_16k")
             if identify_speakers_enabled and non_ad_transcripts:
-                audio_16k = audio_metrics.get("audio_16k")
                 try:
-                    if audio_16k is not None:
+                    if step4_audio_16k is not None:
                         non_ad_transcripts = speaker_identifier.identify_cues(
-                            audio_16k,
+                            step4_audio_16k,
                             non_ad_transcripts,
                             min_sim=speaker_min_sim,
                             margin=speaker_margin,
@@ -3074,8 +3175,6 @@ def process_chunk(target_chunk: Path, is_reprocess: bool = False):
                         )
                 except Exception as e:
                     print(f"[Speaker ID Warning] {target_chunk.name}: {e}")
-                finally:
-                    audio_metrics["audio_16k"] = None
 
                 # Reconcile chunk_transcripts if Pass 1b split any multi-speaker merged cues
                 chunk_transcripts = sorted(
@@ -3164,10 +3263,26 @@ def process_chunk(target_chunk: Path, is_reprocess: bool = False):
                             merged_actor_cuts.append((round(s, 3), round(e, 3), round(e - s, 3)))
                     actor_cut_intervals = merged_actor_cuts
             else:
-                audio_metrics["audio_16k"] = None
                 # Strip _words when identify_speakers_enabled is False
                 for item in chunk_transcripts:
                     item.pop("_words", None)
+
+            if cut_overlap_enabled and step4_audio_16k is not None:
+                try:
+                    overlap_cut_intervals = overlap_detector.detect_overlaps(
+                        step4_audio_16k,
+                        total_dur=total_dur,
+                        prob_threshold=overlap_threshold,
+                        min_overlap_sec=overlap_min_sec,
+                        merge_gap_sec=overlap_gap,
+                        cues=non_ad_transcripts,
+                        min_solo_sec=overlap_min_solo,
+                        max_chunk_ratio=overlap_max_chunk_ratio,
+                    )
+                except Exception as e:
+                    print(f"[Overlap Warning] {target_chunk.name}: {e}")
+            audio_metrics["audio_16k"] = None
+            step4_audio_16k = None
 
             # Fast path: whole chunk covered by cut-actor (no ads, no surviving >= 2s segment) -> lossless archive, skip NVENC
             if actor_cut_intervals and not ad_intervals:
@@ -3200,11 +3315,44 @@ def process_chunk(target_chunk: Path, is_reprocess: bool = False):
                     )
                     return
 
+            # Fast path: whole chunk covered by overlap (no ads/actors, no surviving >= 2s segment) -> lossless archive
+            if overlap_cut_intervals and not ad_intervals and not actor_cut_intervals:
+                overlap_kept = [
+                    (a, b) for (a, b) in compute_kept_segments(overlap_cut_intervals, total_dur)
+                    if (b - a) >= MIN_KEPT_AUDIO_SECONDS
+                ]
+                if not overlap_kept:
+                    overlap_dur = round(sum(d for _, _, d in overlap_cut_intervals), 1)
+                    archive_relocated_chunk(
+                        target_chunk=target_chunk,
+                        target_dir=TRIM_DIR,
+                        new_state="OVERLAP_CUT",
+                        reason=f"whole-chunk overlap ({overlap_dur:.1f}s)",
+                        transcripts=chunk_transcripts,
+                        srt_lines=srt_lines,
+                    )
+                    _record_state_event(
+                        "LIVE_HOUSE",
+                        f"[FEED STATE] Returned to LIVE_HOUSE after overlap cut ({target_chunk.name})",
+                    )
+                    _update_prev_chunk_tail(
+                        chunk_end_dt,
+                        False,
+                        last_speaker=tail_spk[0],
+                        last_speaker_slug=tail_spk[1],
+                        active_slugs=tail_active_slugs,
+                        ended_with_kept=False,
+                        session_centroids=tail_session_centroids,
+                    )
+                    return
+
             cut_intervals: list[tuple[float, float, float]] = []
             if ad_intervals:
                 cut_intervals.extend(ad_intervals)
             if actor_cut_intervals:
                 cut_intervals.extend(actor_cut_intervals)
+            if overlap_cut_intervals:
+                cut_intervals.extend(overlap_cut_intervals)
 
             should_trim_mute = False
             trim_reason = ""
@@ -3272,22 +3420,29 @@ def process_chunk(target_chunk: Path, is_reprocess: bool = False):
                     else ([], [])
                 )
 
-                # Cutting ads/actors/filler left zero surviving speech -> preserve >=4s live muted housemates or archive losslessly
-                if not remapped_transcripts and (ad_intervals or filler_cuts or actor_cut_intervals):
-                    # Pure actor cut on an active (non-muted) chunk: archive directly instead of keeping ambient pause as [PRODUCTION MUTE]
-                    if actor_cut_intervals and not ad_intervals and not filler_cuts and not chunk_silences:
-                        actor_dur = round(sum(d for _, _, d in actor_cut_intervals), 1)
+                # Cutting ads/actors/overlap/filler left zero surviving speech -> preserve >=4s live muted housemates or archive losslessly
+                if not remapped_transcripts and (ad_intervals or filler_cuts or actor_cut_intervals or overlap_cut_intervals):
+                    # Pure actor/overlap cut on an active (non-muted) chunk: archive directly instead of keeping ambient pause as [PRODUCTION MUTE]
+                    if (actor_cut_intervals or overlap_cut_intervals) and not ad_intervals and not filler_cuts and not chunk_silences:
+                        pure_actor = bool(actor_cut_intervals) and not overlap_cut_intervals
+                        dest_archive = ACTOR_TRIM_DIR if pure_actor else TRIM_DIR
+                        state_name = "ACTOR_CUT" if pure_actor else "OVERLAP_CUT"
+                        cut_desc: list[str] = []
+                        if actor_cut_intervals:
+                            cut_desc.append(f"cut-actor ({sum(d for _, _, d in actor_cut_intervals):.1f}s)")
+                        if overlap_cut_intervals:
+                            cut_desc.append(f"overlap ({sum(d for _, _, d in overlap_cut_intervals):.1f}s)")
                         archive_relocated_chunk(
                             target_chunk=target_chunk,
-                            target_dir=ACTOR_TRIM_DIR,
-                            new_state="ACTOR_CUT",
-                            reason=f"cut-actor removed all speech ({actor_dur:.1f}s)",
+                            target_dir=dest_archive,
+                            new_state=state_name,
+                            reason=f"{' + '.join(cut_desc)} removed all speech",
                             transcripts=_clean_transcripts_for_json(chunk_transcripts),
                             srt_lines=srt_lines,
                         )
                         _record_state_event(
                             "LIVE_HOUSE",
-                            f"[FEED STATE] Returned to LIVE_HOUSE after actor cut ({target_chunk.name})",
+                            f"[FEED STATE] Returned to LIVE_HOUSE after {'actor cut' if pure_actor else 'overlap cut'} ({target_chunk.name})",
                         )
                         _update_prev_chunk_tail(
                             chunk_end_dt,
@@ -3304,6 +3459,8 @@ def process_chunk(target_chunk: Path, is_reprocess: bool = False):
                         reason_parts.append(f"{sum(d for _, _, d in ad_intervals):.1f}s ad")
                     if actor_cut_intervals:
                         reason_parts.append(f"{sum(d for _, _, d in actor_cut_intervals):.1f}s cut-actor")
+                    if overlap_cut_intervals:
+                        reason_parts.append(f"{sum(d for _, _, d in overlap_cut_intervals):.1f}s overlap")
                     if filler_cuts:
                         reason_parts.append(trim_reason)
                     fallback_reason = f"{' + '.join(reason_parts)} (no surviving speech lines)"
@@ -3312,21 +3469,27 @@ def process_chunk(target_chunk: Path, is_reprocess: bool = False):
                         ad_cut_intervals=(ad_intervals or None),
                         precomputed_filler=precomputed_filler,
                         extra_cut_intervals=(actor_cut_intervals or None),
+                        overlap_cuts=(overlap_cut_intervals or None),
                         tail_spk=tail_spk,
                     ):
                         return
                 else:
                     has_ad = bool(ad_intervals)
                     has_actor = bool(actor_cut_intervals)
+                    has_overlap = bool(overlap_cut_intervals)
                     has_mute = bool(should_trim_mute)
 
-                    ad_only = has_ad and not has_mute and not has_actor
-                    actor_only = has_actor and not has_ad and not has_mute
+                    ad_only = has_ad and not has_mute and not has_actor and not has_overlap
+                    actor_only = has_actor and not has_ad and not has_mute and not has_overlap
                     dest_dir = AD_TRIM_DIR if ad_only else (ACTOR_TRIM_DIR if actor_only else TRIM_DIR)
                     state_label = (
                         "AD BREAK / CARD"
                         if ad_only
-                        else ("ACTOR_CUT" if actor_only else ("FISH_CAM" if filler_cuts else ("MUTE" if has_mute else "ACTOR_CUT")))
+                        else (
+                            "ACTOR_CUT"
+                            if actor_only
+                            else ("FISH_CAM" if filler_cuts else ("MUTE" if has_mute else ("OVERLAP_CUT" if has_overlap else "ACTOR_CUT")))
+                        )
                     )
 
                     detail_parts: list[str] = []
@@ -3334,6 +3497,8 @@ def process_chunk(target_chunk: Path, is_reprocess: bool = False):
                         detail_parts.append(f"{sum(d for _, _, d in ad_intervals):.1f}s ad")
                     if has_actor:
                         detail_parts.append(f"{sum(d for _, _, d in actor_cut_intervals):.1f}s cut-actor")
+                    if has_overlap:
+                        detail_parts.append(f"{sum(d for _, _, d in overlap_cut_intervals):.1f}s overlap")
                     if has_mute:
                         detail_parts.append(trim_reason)
                     detail = " + ".join(detail_parts)
@@ -3344,7 +3509,7 @@ def process_chunk(target_chunk: Path, is_reprocess: bool = False):
                         count_cam_event=True,
                     )
 
-                    dest_dir.mkdir(exist_ok=True)
+                    dest_dir.mkdir(parents=True, exist_ok=True)
                     archive_mp4 = dest_dir / target_chunk.name
                     trimmed_tmp = target_chunk.with_name(f"{target_chunk.stem}.trimmed.mp4")
 
@@ -3368,14 +3533,15 @@ def process_chunk(target_chunk: Path, is_reprocess: bool = False):
                                 "total_duration": round(total_dur, 3),
                                 "ad_intervals": ad_intervals,
                                 "actor_cut_intervals": actor_cut_intervals,
+                                "overlap_cut_intervals": overlap_cut_intervals,
                                 "silences": chunk_silences if should_trim_mute else [],
                                 "filler_intervals": filler_cuts,
-                                "transcripts": _clean_transcripts_for_json(chunk_transcripts) if has_actor else [],
+                                "transcripts": _clean_transcripts_for_json(chunk_transcripts) if (has_actor or has_overlap) else [],
                             }, indent=2),
                             encoding="utf-8",
                         )
                         (dest_dir / f"{stem}.srt").write_text(
-                            "\n".join(srt_lines) if has_actor else "",
+                            "\n".join(srt_lines) if (has_actor or has_overlap) else "",
                             encoding="utf-8",
                         )
                         with state_lock:
@@ -3399,6 +3565,7 @@ def process_chunk(target_chunk: Path, is_reprocess: bool = False):
                             "total_duration": round(total_dur, 3),
                             "ad_intervals": ad_intervals,
                             "actor_cut_intervals": actor_cut_intervals,
+                            "overlap_cut_intervals": overlap_cut_intervals,
                             "silences": chunk_silences if should_trim_mute else [],
                             "filler_intervals": filler_cuts,
                             "kept_segments": kept_segments,
@@ -3420,6 +3587,8 @@ def process_chunk(target_chunk: Path, is_reprocess: bool = False):
                         tag_parts.append("AD")
                     if has_actor:
                         tag_parts.append("ACTOR")
+                    if has_overlap:
+                        tag_parts.append("OVERLAP")
                     tag = "+".join(tag_parts) + " TRIM"
 
                     event_item = _record_state_event(
@@ -3430,7 +3599,7 @@ def process_chunk(target_chunk: Path, is_reprocess: bool = False):
 
         # 5. Commit final (or trimmed) chunk sidecars in CHUNK_DIR (segments/)
         with state_lock:
-            if stats["active_state"] in ("FISH_CAM", "AD BREAK / CARD", "MUTE", "ACTOR_CUT"):
+            if stats["active_state"] in ("FISH_CAM", "AD BREAK / CARD", "MUTE", "ACTOR_CUT", "OVERLAP_CUT"):
                 stats["active_state"] = "LIVE_HOUSE"
             stats["swear_count"] += new_swears
             stats["drama_count"] += new_drama
@@ -3467,6 +3636,7 @@ def process_chunk(target_chunk: Path, is_reprocess: bool = False):
         ended_in_silence = any(s_end >= (total_dur - 1.0) for _, s_end, _ in chunk_silences)
         ended_in_ad = any(a_end >= (total_dur - 1.0) for _, a_end, _ in ad_intervals)
         ended_in_actor_cut = any(c_end >= (total_dur - 1.0) for _, c_end, _ in actor_cut_intervals)
+        ended_in_overlap = any(o_end >= (total_dur - 1.0) for _, o_end, _ in overlap_cut_intervals)
         tail_has_audio = bool(rms_sec_db) and any(db > SILENCE_NOISE_DB for db in rms_sec_db[-2:])
         ended_active = (
             bool(non_ad_transcripts)
@@ -3474,6 +3644,7 @@ def process_chunk(target_chunk: Path, is_reprocess: bool = False):
             and not ended_in_silence
             and not ended_in_ad
             and not ended_in_actor_cut
+            and not ended_in_overlap
         )
         _update_prev_chunk_tail(
             chunk_end_dt,
@@ -3994,6 +4165,12 @@ def reprocess_chunk_file(
     speaker_device: str = "cpu",
     wespeaker_onnx: str | None = None,
     no_mute: bool = False,
+    cut_overlap: bool = False,
+    overlap_min_sec: float = 0.6,
+    overlap_gap: float = 2.5,
+    overlap_threshold: float = 0.50,
+    overlap_min_solo: float = 4.0,
+    overlap_max_chunk_ratio: float = 0.25,
 ) -> Path:
     """
     Restores the original untrimmed chunk (if archived) into CHUNK_DIR and runs a full
@@ -4015,6 +4192,12 @@ def reprocess_chunk_file(
     pipeline_flags.speaker_device = speaker_device.strip().lower()
     pipeline_flags.wespeaker_onnx = wespeaker_onnx
     pipeline_flags.no_mute = bool(no_mute)
+    pipeline_flags.cut_overlap = bool(cut_overlap)
+    pipeline_flags.overlap_min_sec = float(overlap_min_sec)
+    pipeline_flags.overlap_gap = float(overlap_gap)
+    pipeline_flags.overlap_threshold = float(overlap_threshold)
+    pipeline_flags.overlap_min_solo = float(overlap_min_solo)
+    pipeline_flags.overlap_max_chunk_ratio = float(overlap_max_chunk_ratio)
     speaker_identifier.configure(
         voiceprints_dir=Path(voiceprints_dir) if voiceprints_dir else DEFAULT_VOICEPRINTS_DIR,
         device=pipeline_flags.speaker_device,
