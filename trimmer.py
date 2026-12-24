@@ -2281,6 +2281,7 @@ def _merge_chunk_batch_locked(
     batch_size: int = 10,
     from_burned: bool = False,
     flush_partial: bool = False,
+    allow_mixed_res: bool = False,
 ) -> Path | None:
     """Internal locked implementation of `merge_chunk_batch` enforcing strict contiguous ordering."""
     global _merge_seq
@@ -2336,7 +2337,7 @@ def _merge_chunk_batch_locked(
     for c in candidates[1:batch_size]:
         sig = probe_stream_signature_cached(c)
         res = sig[0][2:4] if sig and sig[0] else None
-        if first_res and res and res != first_res:
+        if not allow_mixed_res and first_res and res and res != first_res:
             res_changed = True
             break
         batch.append(c)
@@ -2448,6 +2449,7 @@ def merge_chunk_batch(
     from_burned: bool = False,
     blocking: bool = False,
     flush_partial: bool = False,
+    allow_mixed_res: bool = False,
 ) -> Path | None:
     """
     Merges closed chunks in strict chronological order into `MERGED_DIR`, draining
@@ -2464,6 +2466,7 @@ def merge_chunk_batch(
                 batch_size=batch_size,
                 from_burned=from_burned,
                 flush_partial=flush_partial,
+                allow_mixed_res=allow_mixed_res,
             )
             if merged is None:
                 break

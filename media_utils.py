@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import re
 import sys
+import math
 import json
 import shutil
 import threading
@@ -40,7 +41,11 @@ def ensure_runtime_dirs() -> None:
     for folder in (CHUNK_DIR, MUTE_DIR, TRIM_DIR, BURNED_DIR, AD_TRIM_DIR, ACTOR_TRIM_DIR, MERGED_DIR):
         folder.mkdir(parents=True, exist_ok=True)
 
-CHUNK_NAME_REGEX = re.compile(r"^chunk_(\d{8}_\d{6})\.mp4$")
+#CHUNK_NAME_REGEX = re.compile(r"^chunk_(\d{8}_\d{6})\.mp4$")
+CHUNK_NAME_REGEX = re.compile(
+    r"^chunk_(\d{8}_\d{6})(?:_(ep\d+)(?:_(?:\d+|head|tail|keep\d+))?)?\.mp4$",
+    re.IGNORECASE,
+)
 SRT_TIME_RE = re.compile(
     r"(\d{2}):(\d{2}):(\d{2}),(\d{3})\s*-->\s*(\d{2}):(\d{2}):(\d{2}),(\d{3})"
 )
@@ -126,10 +131,12 @@ def parse_cutoff_dt(since_spec: str, default_date: str) -> datetime:
 
 
 def normalize_chunk_name(raw_name: str) -> str:
-    name = raw_name.strip()
+    name = (raw_name or "").strip()
     if ":" in name:
         name = name.split(":", 1)[0].strip()
-    if not name.endswith(".mp4"):
+    if not name:
+        return ""
+    if not name.lower().endswith(".mp4"):
         name = f"{name}.mp4"
     return name
 
@@ -137,13 +144,20 @@ def normalize_chunk_name(raw_name: str) -> str:
 def filter_after_last_chunk(chunks: list[Path], last_chunk_arg: str) -> list[Path] | None:
     """Returns chunks strictly after `last_chunk_arg`, falling back to timestamp comparison if relocated."""
     target_name = normalize_chunk_name(last_chunk_arg)
+    if not target_name:
+        return None
     for idx, chunk_path in enumerate(chunks):
         if chunk_path.name == target_name:
             return chunks[idx + 1 :]
-    if CHUNK_NAME_REGEX.match(target_name):
-        last_dt = parse_chunk_start_dt(Path(target_name))
+    match = CHUNK_NAME_REGEX.match(target_name)
+    if match:
+        try:
+            last_dt = datetime.strptime(match.group(1), "%Y%m%d_%H%M%S")
+        except ValueError:
+            return None
         return [c for c in chunks if parse_chunk_start_dt(c) > last_dt]
     return None
+
 
 def parse_chunk_start_dt(chunk_path: Path) -> datetime:
     match = CHUNK_NAME_REGEX.match(chunk_path.name)
@@ -152,10 +166,15 @@ def parse_chunk_start_dt(chunk_path: Path) -> datetime:
             return datetime.strptime(match.group(1), "%Y%m%d_%H%M%S")
         except ValueError:
             pass
-    return datetime.fromtimestamp(chunk_path.stat().st_mtime)
+    try:
+        return datetime.fromtimestamp(chunk_path.stat().st_mtime)
+    except (OSError, ValueError):
+        return datetime(1970, 1, 1)
 
 
 def format_srt_time(seconds: float) -> str:
+    if not math.isfinite(seconds):
+        seconds = 0.0
     total_ms = int(round(max(0.0, seconds) * 1000.0))
     hours, rem_ms = divmod(total_ms, 3_600_000)
     minutes, rem_ms = divmod(rem_ms, 60_000)
@@ -259,7 +278,10 @@ def _probe_media_duration_raw(media_path: Path) -> float | None:
         ]
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
         if res.returncode == 0 and res.stdout.strip():
-            return max(0.0, float(res.stdout.strip()))
+            val = float(res.stdout.strip())
+            if not math.isfinite(val):
+                return None
+            return max(0.0, val)
     except Exception:
         pass
     return None
@@ -330,9 +352,11 @@ def probe_keyframe_deltas(mp4_path: Path) -> tuple[float, ...]:
             parts = line.strip().split(",")
             if len(parts) >= 2 and "K" in parts[1] and parts[0] and parts[0] != "N/A":
                 try:
-                    kf_times.append(float(parts[0]))
+                    kf_t = float(parts[0])
                 except ValueError:
                     continue
+                if math.isfinite(kf_t):
+                    kf_times.append(kf_t)
         if len(kf_times) < 2:
             return ()
         kf_times.sort()
@@ -427,10 +451,13 @@ def _safe_int(val) -> int | None:
 
 
 def _safe_float(val) -> float | None:
+    if val in (None, "", "N/A"):
+        return None
     try:
-        return float(val) if val not in (None, "", "N/A") else None
+        parsed = float(val)
     except (TypeError, ValueError):
         return None
+    return parsed if math.isfinite(parsed) else None
 
 
 def _parse_rate(raw: str | None) -> float | None:
@@ -786,7 +813,7 @@ def encode_slice_group(
         mixed_dims = any(d != target_dims for d in dims)
     else:
         mixed_dims = len(set(dims)) > 1
-        target_w, target_h = dims[0] if mixed_dims else (None, None)
+        target_w, target_h = max(dims, key=lambda d: d[0] * d[1]) if mixed_dims else (None, None)
 
     filter_lines: list[str] = []
     concat_pins: list[str] = []
@@ -796,8 +823,9 @@ def encode_slice_group(
         v_chain = "setpts=PTS-STARTPTS"
         if mixed_dims and target_w and target_h:
             v_chain = (
-                f"scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,"
-                f"pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2,setsar=1,{v_chain}"
+                f"scale={target_w}:{target_h}:force_original_aspect_ratio=decrease:"
+                f"in_color_matrix=bt709:out_color_matrix=bt709:out_range=tv,"
+                f"pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p,{v_chain}"
             )
         a_chain = f"aformat=sample_rates={audio_rate}:channel_layouts=stereo,asetpts=PTS-STARTPTS"
         if use_audio_fades and sl.duration_sec >= max(0.30, audio_fade_sec * 4.0):
@@ -954,6 +982,8 @@ def encode_and_concat_slices(
     Extracts and concatenates `slices` into `out_mp4`.
     Batches into sub-clips of <= `max_inputs_per_pass` segments when needed, then `-c copy` concats.
     """
+    if max_inputs_per_pass <= 0:
+        raise ValueError(f"max_inputs_per_pass must be > 0, got {max_inputs_per_pass}")
     valid_slices = [sl for sl in slices if sl.duration_sec >= 0.25 and sl.src_mp4.exists()]
     if not valid_slices:
         return False
@@ -980,7 +1010,7 @@ def encode_and_concat_slices(
         for sig in all_sigs
         if sig and sig[0] and sig[0][2] and sig[0][3]
     ]
-    global_target_dims = all_dims[0] if len(set(all_dims)) > 1 else None
+    global_target_dims = max(all_dims, key=lambda d: d[0] * d[1]) if len(set(all_dims)) > 1 else None
 
     tmp_dir = out_mp4.parent / f".trim_{out_mp4.stem}_{os.getpid()}"
     tmp_dir.mkdir(parents=True, exist_ok=True)
@@ -1040,6 +1070,8 @@ def encode_and_concat_hybrid(
     using `concat=n=N:v=1:a=1` so per-chunk A/V deltas align inside each run.
     Returns `(ok, copied_chunk_count, encoded_chunk_count)`.
     """
+    if max_inputs_per_pass <= 0:
+        raise ValueError(f"max_inputs_per_pass must be > 0, got {max_inputs_per_pass}")
     valid_slices = [sl for sl in slices if sl.duration_sec >= 0.25 and sl.src_mp4.exists()]
     if not valid_slices:
         return False, 0, 0
@@ -1053,7 +1085,7 @@ def encode_and_concat_hybrid(
     ]
     if not all_dims:
         return False, 0, 0
-    target_dims = all_dims[0]
+    target_dims = max(all_dims, key=lambda d: d[0] * d[1])
 
     # Classify each slice: full-file NVENC High@L4.1 candidates vs slices needing encode
     is_cand: list[bool] = []

@@ -1,5 +1,17 @@
+# Core pipeline (trimmer.py, stream_parser.py, episode_align.py, highlights.py, map_studio_moments.py)
 faster-whisper>=1.0.3
 wespeaker>=1.0.0
 numpy>=1.26.0,<2.0.0
 yt-dlp>=2024.10.0
 onnxruntime>=1.16.0
+rapidfuzz>=3.0.0
+
+# Optional: find_comedy_candidates.py audio detectors (uncomment or install per-feature)
+# soundfile>=0.12.1
+# panns-inference>=0.1.0
+# pyannote.audio>=3.1.0
+# huggingface_hub>=0.23.0
+
+# Optional: find_comedy_candidates.py --gemini-refine (Gemini Developer API)
+# google-genai>=2.34.0
+# pydantic>=2.0.0
