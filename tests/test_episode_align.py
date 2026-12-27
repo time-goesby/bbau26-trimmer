@@ -19,7 +19,7 @@ import tempfile
 import types
 import unittest
 import wave
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
@@ -777,6 +777,519 @@ class TestPass2HardeningMergeAndStitch(unittest.TestCase):
         self.assertIsNone(
             find_comedy_candidates.EPISODE_SCENE_CHUNK_RE.search("chunk_20261104_102500.mp4")
         )
+
+
+    def test_13_filter_moments_mode_a_strips_episode_clips_and_keeps_unseen(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            seg_dir = root / "segments"
+            seg_dir.mkdir()
+            align_path = _make_sample_alignment_json(root / "ep09_alignment.json")
+            moments_in = root / "combined_moments.txt"
+            moments_out = root / "unseen_filtered.txt"
+
+            # Plain unseen chunk (18:30:00, outside aired spans), plain aired chunk (18:00:00),
+            # inserted episode-only scene (_ep09_03.mp4), and livestream remnant (_ep09_head.mp4)
+            plain_unseen = seg_dir / "chunk_20261103_183000.mp4"
+            plain_aired = seg_dir / "chunk_20261103_180000.mp4"
+            ep_scene = seg_dir / "chunk_20261103_180300_ep09_03.mp4"
+            ep_head = seg_dir / "chunk_20261103_180000_ep09_head.mp4"
+            for p in (plain_unseen, plain_aired, ep_scene, ep_head):
+                p.write_bytes(b"x" * 16)
+
+            moments_in.write_text(
+                "\n".join([
+                    "# Combined Day 9",
+                    "chunk_20261103_180300_ep09_03.mp4:0-40",
+                    "chunk_20261103_180300_ep09_99.mp4:0-10",  # absent from segments/, still stripped
+                    "chunk_20261103_180000_ep09_head.mp4:0-30",  # overlaps aired scene 1 -> dropped
+                    "chunk_20261103_183000.mp4:0-30",  # genuine unseen plain chunk -> kept
+                    "chunk_20261103_190000.mp4:0-20",  # unknown/missing plain chunk -> passed through
+                ]) + "\n",
+                encoding="utf-8",
+            )
+
+            with patch.object(episode_align, "probe_duration_safe", return_value=60.0):
+                rc = episode_align.export_unseen_only(
+                    align_paths=[align_path],
+                    segments_dir=seg_dir,
+                    out_spec=moments_out,
+                    out_exclude_json=None,
+                    exclude_mode="scene",
+                    keep_extended_ratio=0.0,
+                    merge_gap_sec=60.0,
+                    cue_pad_sec=5.0,
+                    filter_moments=moments_in,
+                )
+            self.assertEqual(rc, 0)
+            out_text = moments_out.read_text(encoding="utf-8")
+            self.assertNotIn("_ep09_03.mp4", out_text)
+            self.assertNotIn("_ep09_99.mp4", out_text)
+            self.assertNotIn("_ep09_head.mp4", out_text)
+            self.assertIn("chunk_20261103_183000.mp4:0-30", out_text)
+            self.assertIn("chunk_20261103_190000.mp4:0-20", out_text)
+
+    def test_14_redbee_whisper_divergence_fusion_and_scene_matching(self):
+        # 1. Fusion transfers Red Bee structural flags & fallback speaker despite wording/filler/casing drift
+        wc = episode_align.EpisodeCue(
+            idx=0, start=10.2, end=13.4,
+            text="wait are you serious mate we just won 50 000 today",
+        )
+        rc = episode_align.EpisodeCue(
+            idx=0, start=10.0, end=13.5,
+            text="Wait—are you SERIOUS, mate?! We just won ¤50,000 today!",
+            redbee_speaker="BIG BROTHER",
+            is_big_brother=True,
+        )
+        fused = episode_align.fuse_whisper_and_redbee([wc], [rc])
+        self.assertTrue(fused[0].is_big_brother)
+        self.assertEqual(fused[0].redbee_speaker, "BIG BROTHER")
+
+        # 2. Scene matching tolerates dropped filler, contraction, homophone, and AU/US spelling variance
+        base_dt = datetime(2026, 11, 3, 18, 0, 0)
+        ep_texts = [
+            "I mean, like, we are definitely going to win this",
+            "I can't believe you actually did that",
+            "Look at that favourite colour right there",
+        ]
+        live_texts = [
+            "we are definitely going to win this",
+            "I cannot believe you actually did that",
+            "Look at that favorite color right there",
+        ]
+        ep_cues_by_idx = {
+            i: {"idx": i, "start": float(i * 5), "end": float(i * 5 + 3), "text": t}
+            for i, t in enumerate(ep_texts)
+        }
+        live_cues = []
+        shingle_index: dict[str, list[int]] = {}
+        for i, lt in enumerate(live_texts):
+            norm = episode_align.normalize_text(lt)
+            toks = episode_align.tokenize(norm)
+            lc = episode_align.LiveCue(
+                idx=i,
+                chunk_name="chunk_20261103_180000.mp4",
+                chunk_path="chunk_20261103_180000.mp4",
+                chunk_start=float(i * 5),
+                chunk_end=float(i * 5 + 3),
+                wall_dt=base_dt + timedelta(seconds=i * 5),
+                end_dt=base_dt + timedelta(seconds=i * 5 + 3),
+                text=lt,
+                norm_text=norm,
+                tokens=toks,
+                speaker=None,
+            )
+            live_cues.append(lc)
+            for sh in episode_align.make_shingles(toks, n=3):
+                shingle_index.setdefault(sh, []).append(i)
+
+        scene = {"cue_indices": [0, 1, 2], "speech_sec": 9.0}
+        match = episode_align.match_scene_to_livestream(
+            scene, ep_cues_by_idx, live_cues, shingle_index,
+            min_cue_score=72.0, min_match_cues=3,
+        )
+        self.assertIsNotNone(match)
+        self.assertEqual(match["matched_cue_count"], 3)
+
+        # 3. Single middle-word Whisper substitution (0 shared 3-grams) now matches via fallback index
+        s_a = set(episode_align.make_shingles(episode_align.tokenize("you should really stop talking"), 3))
+        s_b = set(episode_align.make_shingles(episode_align.tokenize("you should definitely stop talking"), 3))
+        self.assertEqual(len(s_a & s_b), 0)
+
+        ep_drift = [
+            "you should really stop talking",
+            "we never agreed to split the food rations",
+            "everyone saw the chocolate stashed under the pillow",
+        ]
+        live_drift = [
+            "you should definitely stop talking",
+            "we never agreed to divide the food rations",
+            "everyone saw the chocolates stashed under the pillow",
+        ]
+        ep_drift_map = {
+            i: {"idx": i, "start": float(i * 6), "end": float(i * 6 + 3), "text": t}
+            for i, t in enumerate(ep_drift)
+        }
+        live_drift_cues = []
+        shingle_drift: dict[str, list[int]] = {}
+        for i, lt in enumerate(live_drift):
+            norm = episode_align.normalize_text(lt)
+            toks = episode_align.tokenize(norm)
+            live_drift_cues.append(
+                episode_align.LiveCue(
+                    idx=i,
+                    chunk_name="chunk_20261103_180000.mp4",
+                    chunk_path="chunk_20261103_180000.mp4",
+                    chunk_start=float(i * 6),
+                    chunk_end=float(i * 6 + 3),
+                    wall_dt=base_dt + timedelta(seconds=i * 6),
+                    end_dt=base_dt + timedelta(seconds=i * 6 + 3),
+                    speaker=None,
+                    text=lt,
+                    norm_text=norm,
+                    tokens=toks,
+                )
+            )
+            for sh in episode_align.make_shingles(toks, n=3):
+                shingle_drift.setdefault(sh, []).append(i)
+
+        fb_drift = episode_align.build_fallback_shingle_index(live_drift_cues)
+        drift_match = episode_align.match_scene_to_livestream(
+            {"cue_indices": [0, 1, 2], "speech_sec": 9.0},
+            ep_drift_map,
+            live_drift_cues,
+            shingle_drift,
+            min_cue_score=72.0,
+            min_match_cues=3,
+            fallback_index=fb_drift,
+        )
+        self.assertIsNotNone(drift_match)
+        self.assertEqual(drift_match["matched_cue_count"], 3)
+
+    def test_15_whisper_prefix_stripping_split_cues_topk_and_outlier_trim(self):
+        base_dt = datetime(2026, 11, 4, 14, 0, 0)
+
+        def _make_live_cues(entries: list[tuple[float, float, str, str | None]]):
+            cues = []
+            idx3: dict[str, list[int]] = {}
+            for i, (s, e, txt, spk) in enumerate(entries):
+                norm = episode_align.normalize_text(txt)
+                toks = episode_align.tokenize(norm)
+                cues.append(
+                    episode_align.LiveCue(
+                        idx=i,
+                        chunk_name="chunk_20261104_140000.mp4",
+                        chunk_path="chunk_20261104_140000.mp4",
+                        chunk_start=s,
+                        chunk_end=e,
+                        wall_dt=base_dt + timedelta(seconds=s),
+                        end_dt=base_dt + timedelta(seconds=e),
+                        speaker=spk,
+                        text=txt,
+                        norm_text=norm,
+                        tokens=toks,
+                    )
+                )
+                sh3 = set(episode_align.make_shingles(toks, n=3))
+                stripped = episode_align.strip_boilerplate_prefix(norm)
+                if stripped and stripped != norm:
+                    sh3.update(episode_align.make_shingles(episode_align.tokenize(stripped), n=3))
+                for sh in sh3:
+                    idx3.setdefault(sh, []).append(i)
+            fb = episode_align.build_fallback_shingle_index(cues)
+            return cues, idx3, fb
+
+        # 1. Long "This is Big Brother." line + split episode cues ("Keep me focused." / "I get distracted.")
+        #    + reverse split livestream cues ("Where do you" / "want the scraps?")
+        #    + decoy speaker-bonus hit in a different hour (tests top-K retention)
+        #    + stray outlier hit 15 minutes later (tests >8 min outlier-tail trimming)
+        live_cues, idx3, fb = _make_live_cues([
+            # Real scene at 14:00:00 - 14:00:40
+            (0.0, 4.0, "Your next customer requires some lawn maintenance.", "Big Brother"),
+            (10.0, 14.0, "Keep me focused because I get distracted.", "Anita"),
+            (20.0, 22.0, "Where do you", "Austin"),
+            (22.5, 24.5, "want the scraps right now?", "Austin"),
+            (30.0, 34.0, "No fluffing around Anita.", "Austin"),
+            # Stray outlier hit 15 minutes later (900s > 480s trim threshold)
+            (950.0, 954.0, "I get distracted when I'm working with a hot guy.", "Anita"),
+            # Decoy exact match 2 hours later WITH matching speaker tag (+6 bonus)
+            (7200.0, 7204.0, "No fluffing around Anita.", "Austin"),
+        ])
+
+        ep_cues_by_idx = {
+            0: {"idx": 0, "start": 0.0, "end": 4.0, "text": "This is Big Brother. Your next customer requires some lawn maintenance.", "speaker": "Big Brother"},
+            # Pure boilerplate should still be ignored
+            1: {"idx": 1, "start": 5.0, "end": 7.0, "text": "This is Big Brother. Please leave the Big Brother house.", "speaker": "Big Brother"},
+            # Split episode cues matching single live cue #1
+            2: {"idx": 2, "start": 10.0, "end": 11.5, "text": "Keep me focused.", "speaker": "Anita"},
+            3: {"idx": 3, "start": 12.0, "end": 13.5, "text": "I get distracted.", "speaker": "Anita"},
+            # Single episode cue matching split live cues #2 + #3
+            4: {"idx": 4, "start": 18.0, "end": 21.0, "text": "Where do you want the scraps right now?", "speaker": "Austin"},
+            # Matches both live #4 (no speaker tag on ep -> tie) and decoy #6
+            5: {"idx": 5, "start": 25.0, "end": 28.0, "text": "No fluffing around, Anita.", "speaker": "Austin"},
+            # Matches stray outlier live #5 at +15 min
+            6: {"idx": 6, "start": 32.0, "end": 36.0, "text": "I get distracted when I'm working with a hot guy.", "speaker": "Anita"},
+        }
+
+        # Verify pure boilerplate is stripped/rejected while substantive BB cue survives
+        self.assertEqual(
+            episode_align.strip_boilerplate_prefix(
+                episode_align.normalize_text("This is Big Brother. Your next customer requires some lawn maintenance.")
+            ),
+            "your next customer requires some lawn maintenance",
+        )
+        pure_bp = episode_align.strip_boilerplate_prefix(
+            episode_align.normalize_text("This is Big Brother. Please leave the Big Brother house.")
+        )
+        self.assertIsNotNone(episode_align.BOILERPLATE_ANCHOR_RE.fullmatch(pure_bp))
+
+        match = episode_align.match_scene_to_livestream(
+            {"cue_indices": list(ep_cues_by_idx.keys()), "speech_sec": 22.0},
+            ep_cues_by_idx,
+            live_cues,
+            idx3,
+            min_cue_score=72.0,
+            min_match_cues=3,
+            fallback_index=fb,
+        )
+        self.assertIsNotNone(match)
+        # Outlier at +950s must be trimmed so live_end_iso stays at 14:00:34 (not 14:15:54)
+        self.assertEqual(match["matched_cue_count"], 4)
+        self.assertEqual(
+            datetime.fromisoformat(match["live_start_iso"]),
+            base_dt + timedelta(seconds=0.0),
+        )
+        self.assertEqual(
+            datetime.fromisoformat(match["live_end_iso"]),
+            base_dt + timedelta(seconds=34.0),
+        )
+
+    def test_16_apostrophe_normalization_and_min_content_words(self):
+        # 1. Straight and curly apostrophes strip cleanly so contractions match Whisper drift
+        self.assertEqual(
+            episode_align.normalize_text("Don't worry, they’re not going."),
+            episode_align.normalize_text("Dont worry, theyre not going."),
+        )
+        self.assertEqual(
+            episode_align.tokenize("I'm sure it's fine"),
+            ["im", "sure", "its", "fine"],
+        )
+
+        # 2. Filler-only 4+ word cues are rejected by min_content_words >= 2, while real cues pass
+        cues = [
+            {"idx": 0, "start": 0.0, "end": 2.0, "text": "Yeah, I don't know what it is."},
+            {"idx": 1, "start": 5.0, "end": 7.0, "text": "Oh my God, yeah, I know."},
+            {"idx": 2, "start": 10.0, "end": 12.0, "text": "It is what it is."},
+            {"idx": 3, "start": 15.0, "end": 17.5, "text": "Oh my god, they're so small."},
+            {"idx": 4, "start": 20.0, "end": 22.5, "text": "You literally have to do it with scissors."},
+        ]
+        units = episode_align._build_ep_search_units(cues)
+        kept_indices = [u[1] for u in units]
+        self.assertEqual(kept_indices, [(3,), (4,)])
+
+
+    def test_17_number_conflict_spelling_cast_conflict_and_pa_boundary_trim(self):
+        # 1. AU/UK <-> US spelling canonicalization + number extraction
+        self.assertEqual(
+            episode_align.normalize_text("Cut it to five centimetres with favourite colour"),
+            "cut it to five centimeters with favorite color",
+        )
+        self.assertTrue(
+            episode_align.has_number_conflict(
+                episode_align.normalize_text("would like it cut down to 30 centimeters high"),
+                episode_align.normalize_text("would like it cut down to five centimetres high"),
+            )
+        )
+        self.assertFalse(
+            episode_align.has_number_conflict(
+                episode_align.normalize_text("we just won 50 000 today"),
+                episode_align.normalize_text("We just won ¤50,000 today"),
+            )
+        )
+        self.assertFalse(
+            episode_align.has_number_conflict(
+                episode_align.normalize_text("No one will know about 5 biscuits"),
+                episode_align.normalize_text("five biscuits under the pillow"),
+            )
+        )
+
+        # 2. Day 10 Ch24 (30cm) vs Ch25 (5cm) scenario:
+        #    - 30cm vs 5cm briefing is rejected by number conflict
+        #    - Earlier "Your next customer requires some lawn maintenance" PA lead at 00:44:42
+        #      is trimmed because the contradicted 30cm/5cm cue sits between it and 00:45:53
+        #    - Matched span starts cleanly at 00:45:53 (preserving Austin's 30cm reaction!)
+        base_dt = datetime(2026, 11, 4, 14, 44, 42)
+        live_entries = [
+            (0.0, 4.0, "Your next customer requires some lawn maintenance.", "Big Brother"),
+            (11.0, 17.0, "The customer is very particular about their lawn and would like it cut down to 30 centimeters high.", "Big Brother"),
+            (28.0, 34.0, "So he doesn't want these little overgrowths gone.", "Austin"),
+            (71.0, 73.5, "You literally have to know it was scissors.", "Austin"),
+            (74.0, 76.5, "Oh my god, they're so small.", "Anita"),
+            (109.0, 111.5, "No fluffing around Anita.", "Austin"),
+            (113.0, 116.5, "Keep me focused because I get distracted.", "Anita"),
+            (117.0, 118.5, "Where do you want the scraps?", "Austin"),
+            (118.0, 121.0, "I get distracted when I'm working with a hot guy.", "Anita"),
+        ]
+        live_cues = []
+        idx3: dict[str, list[int]] = {}
+        for i, (s, e, txt, spk) in enumerate(live_entries):
+            norm = episode_align.normalize_text(txt)
+            toks = episode_align.tokenize(norm)
+            live_cues.append(
+                episode_align.LiveCue(
+                    idx=i,
+                    chunk_name="chunk_20261104_144400.mp4",
+                    chunk_path="chunk_20261104_144400.mp4",
+                    chunk_start=s,
+                    chunk_end=e,
+                    wall_dt=base_dt + timedelta(seconds=s),
+                    end_dt=base_dt + timedelta(seconds=e),
+                    speaker=spk,
+                    text=txt,
+                    norm_text=norm,
+                    tokens=toks,
+                )
+            )
+            for sh in set(episode_align.make_shingles(toks, 3)):
+                idx3.setdefault(sh, []).append(i)
+        fb = episode_align.build_fallback_shingle_index(live_cues)
+
+        ep_entries = [
+            (0.0, 4.0, "This is Big Brother. Your next customer requires some lawn maintenance.", "Big Brother", True),
+            (5.5, 11.5, "The customer is very particular about their lawn and would like it cut down to five centimetres high.", "Big Brother", True),
+            (13.5, 16.0, "You literally have to do it with scissors.", "Big Brother", False),
+            (21.5, 23.0, "Oh my god, they're so small.", "Anita", False),
+            (23.1, 25.0, "No fluffing around, Anita.", "Austin", False),
+            (28.4, 29.6, "Keep me focused.", "Anita", False),
+            (29.8, 30.8, "I get distracted.", "Anita", False),
+            (31.0, 32.0, "Where do you want the scraps?", "Austin", False),
+            (32.1, 34.5, "I get distracted when I'm working with a hot guy.", "Anita", False),
+        ]
+        ep_map = {
+            i: {"idx": i, "start": s, "end": e, "text": txt, "speaker": spk, "is_big_brother": is_bb}
+            for i, (s, e, txt, spk, is_bb) in enumerate(ep_entries)
+        }
+        cast_names = episode_align.collect_known_cast_names(live_cues, ep_map)
+        m = episode_align.match_scene_to_livestream(
+            {"cue_indices": list(ep_map.keys()), "speech_sec": 34.0},
+            ep_map,
+            live_cues,
+            idx3,
+            min_cue_score=72.0,
+            min_match_cues=3,
+            fallback_index=fb,
+            cast_names=cast_names,
+        )
+        self.assertIsNotNone(m)
+        # Must start at 71.0s (scissors line), NOT 0.0s (30cm lawn briefing)!
+        self.assertEqual(
+            datetime.fromisoformat(m["live_start_iso"]),
+            base_dt + timedelta(seconds=71.0),
+        )
+        self.assertEqual(
+            datetime.fromisoformat(m["live_end_iso"]),
+            base_dt + timedelta(seconds=121.0),
+        )
+        self.assertEqual(m["pa_boundary_trimmed"], 1)
+
+    def test_18_pa_template_cast_conflict_monotonicity_and_wide_gap_flag(self):
+        base_dt = datetime(2026, 11, 4, 15, 0, 0)
+
+        # 1. PA-template-only scene calling different housemates (Austin & Anita vs Talia & Matthew) is rejected
+        live_pa = [
+            (0.0, 2.0, "Austin and Anita.", "Big Brother"),
+            (2.5, 5.5, "Your shift at the Hire a Housemate workshop begins now.", "Big Brother"),
+            (6.0, 9.0, "Please put on your uniforms and report to the workshop.", "Big Brother"),
+            (9.5, 12.0, "Your tools will be waiting inside the workshop room.", "Big Brother"),
+        ]
+        live_cues = []
+        idx3: dict[str, list[int]] = {}
+        for i, (s, e, txt, spk) in enumerate(live_pa):
+            norm = episode_align.normalize_text(txt)
+            toks = episode_align.tokenize(norm)
+            live_cues.append(
+                episode_align.LiveCue(
+                    idx=i, chunk_name="chunk_20261104_150000.mp4", chunk_path="chunk_20261104_150000.mp4",
+                    chunk_start=s, chunk_end=e, wall_dt=base_dt + timedelta(seconds=s),
+                    end_dt=base_dt + timedelta(seconds=e), speaker=spk, text=txt, norm_text=norm, tokens=toks,
+                )
+            )
+            for sh in set(episode_align.make_shingles(toks, 3)):
+                idx3.setdefault(sh, []).append(i)
+        ep_pa = {
+            0: {"idx": 0, "start": 0.0, "end": 2.0, "text": "Talia and Matthew.", "speaker": "Big Brother", "is_big_brother": True},
+            1: {"idx": 1, "start": 2.5, "end": 5.5, "text": "Your shift at the Hire a Housemate workshop begins now.", "speaker": "Big Brother", "is_big_brother": True},
+            2: {"idx": 2, "start": 6.0, "end": 9.0, "text": "Please put on your uniforms and report to the workshop.", "speaker": "Big Brother", "is_big_brother": True},
+            3: {"idx": 3, "start": 9.5, "end": 12.0, "text": "Your tools will be waiting inside the workshop room.", "speaker": "Big Brother", "is_big_brother": True},
+        }
+        cast_names = {"austin", "anita", "tahlia", "matthew"}
+        pa_match = episode_align.match_scene_to_livestream(
+            {"cue_indices": [0, 1, 2, 3], "speech_sec": 12.0},
+            ep_pa,
+            live_cues,
+            idx3,
+            min_cue_score=72.0,
+            min_match_cues=3,
+            fallback_index=episode_align.build_fallback_shingle_index(live_cues),
+            cast_names=cast_names,
+        )
+        self.assertIsNone(pa_match)
+
+        # 2. Scrambled reverse-order hits fail the monotonicity floor (min_mono_ratio=0.60)
+        rev_live = [
+            (0.0, 3.0, "Everyone ran outside to watch the helicopter landing", "Ryan"),
+            (60.0, 63.0, "Nobody remembered to lock the pantry door after lunch", "Ebony"),
+            (120.0, 123.0, "Somebody hid three chocolate bars underneath the pillow", "Matthew"),
+            (180.0, 183.0, "The entire backyard smelled like burnt chickpea soup", "Anita"),
+        ]
+        rcues = []
+        ridx3: dict[str, list[int]] = {}
+        for i, (s, e, txt, spk) in enumerate(rev_live):
+            norm = episode_align.normalize_text(txt)
+            toks = episode_align.tokenize(norm)
+            rcues.append(
+                episode_align.LiveCue(
+                    idx=i, chunk_name="chunk_20261104_150000.mp4", chunk_path="chunk_20261104_150000.mp4",
+                    chunk_start=s, chunk_end=e, wall_dt=base_dt + timedelta(seconds=s),
+                    end_dt=base_dt + timedelta(seconds=e), speaker=spk, text=txt, norm_text=norm, tokens=toks,
+                )
+            )
+            for sh in set(episode_align.make_shingles(toks, 3)):
+                ridx3.setdefault(sh, []).append(i)
+        ep_rev = {
+            0: {"idx": 0, "start": 0.0, "end": 3.0, "text": rev_live[3][2]},
+            1: {"idx": 1, "start": 5.0, "end": 8.0, "text": rev_live[2][2]},
+            2: {"idx": 2, "start": 10.0, "end": 13.0, "text": rev_live[1][2]},
+            3: {"idx": 3, "start": 15.0, "end": 18.0, "text": rev_live[0][2]},
+        }
+        self.assertIsNone(
+            episode_align.match_scene_to_livestream(
+                {"cue_indices": [0, 1, 2, 3], "speech_sec": 12.0},
+                ep_rev, rcues, ridx3, min_cue_score=72.0, min_match_cues=3,
+            )
+        )
+
+        # 3. Single-word repeated stutter fails unique content-word gate
+        stutter = [{"idx": 0, "start": 0.0, "end": 2.0, "text": "scissors scissors scissors scissors"}]
+        self.assertEqual(episode_align._build_ep_search_units(stutter), [])
+
+        # 4. Wide internal livestream gap (> 240s, low coverage) sets has_wide_live_gap=True
+        wide_live = [
+            (0.0, 3.0, "Everyone ran outside to watch the helicopter landing", "Ryan"),
+            (5.0, 8.0, "Nobody remembered to lock the pantry door after lunch", "Ebony"),
+            (320.0, 323.0, "Somebody hid three chocolate bars underneath the pillow", "Matthew"),
+            (325.0, 328.0, "The entire backyard smelled like burnt chickpea soup", "Anita"),
+        ]
+        # Add filler live speech inside the 300s gap so coverage ratio < 0.35
+        for k in range(20, 300, 5):
+            wide_live.append((float(k), float(k + 4.0), f"Unrelated livestream chatter number {k} in kitchen", "Heath"))
+        wcues = []
+        widx3: dict[str, list[int]] = {}
+        for i, (s, e, txt, spk) in enumerate(wide_live):
+            norm = episode_align.normalize_text(txt)
+            toks = episode_align.tokenize(norm)
+            wcues.append(
+                episode_align.LiveCue(
+                    idx=i, chunk_name="chunk_20261104_150000.mp4", chunk_path="chunk_20261104_150000.mp4",
+                    chunk_start=s, chunk_end=e, wall_dt=base_dt + timedelta(seconds=s),
+                    end_dt=base_dt + timedelta(seconds=e), speaker=spk, text=txt, norm_text=norm, tokens=toks,
+                )
+            )
+            for sh in set(episode_align.make_shingles(toks, 3)):
+                widx3.setdefault(sh, []).append(i)
+        ep_wide = {
+            0: {"idx": 0, "start": 0.0, "end": 3.0, "text": wide_live[0][2]},
+            1: {"idx": 1, "start": 5.0, "end": 8.0, "text": wide_live[1][2]},
+            2: {"idx": 2, "start": 12.0, "end": 15.0, "text": wide_live[2][2]},
+            3: {"idx": 3, "start": 17.0, "end": 20.0, "text": wide_live[3][2]},
+        }
+        wm = episode_align.match_scene_to_livestream(
+            {"cue_indices": [0, 1, 2, 3], "speech_sec": 12.0},
+            ep_wide, wcues, widx3, min_cue_score=72.0, min_match_cues=3,
+        )
+        self.assertIsNotNone(wm)
+        self.assertTrue(wm["has_wide_live_gap"])
+        self.assertGreater(wm["max_internal_live_gap_sec"], 240.0)
 
 
 if __name__ == "__main__":

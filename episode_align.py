@@ -91,6 +91,7 @@ EXT_CHUNK_REGEX = (
         re.IGNORECASE,
     )
 )
+EPISODE_SCENE_CHUNK_RE = re.compile(r"_ep\d+_\d+\.mp4$", re.IGNORECASE)
 SRT_TIME_RE = re.compile(
     r"(\d{2}):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(\d{2}):(\d{2}):(\d{2})[,.](\d{3})"
 )
@@ -101,7 +102,7 @@ REDBEE_SPEAKER_RE = re.compile(
     r"[A-Z][A-Za-z]{2,14})\s*:\s*(.*)$"
 )
 LIVE_SPEAKER_TAG_RE = re.compile(r"^\[([^\]]{1,32})\]\s*(.*)$")
-WORD_RE = re.compile(r"[a-z0-9']+")
+WORD_RE = re.compile(r"[a-z0-9]+")
 
 RECAP_START_RE = re.compile(
     r"\b(?:previously on big brother|last night on big brother)\b",
@@ -137,6 +138,76 @@ STOP_SHINGLE_WORDS = {
     "it", "is", "the", "a", "to", "and", "that", "so", "ok", "okay", "um", "uh",
 }
 
+STOP_CONTENT_WORDS = STOP_SHINGLE_WORDS | {
+    "an", "are", "be", "but", "do", "dont", "for", "go", "got", "have", "he",
+    "her", "him", "in", "its", "know", "me", "not", "of", "on", "or", "really",
+    "right", "she", "thats", "then", "there", "they", "this", "was", "we",
+    "well", "what", "with", "your", "youre",
+}
+
+SPELLING_CANONICAL_MAP = {
+    "centimetre": "centimeter",
+    "centimetres": "centimeters",
+    "metre": "meter",
+    "metres": "meters",
+    "kilometre": "kilometer",
+    "kilometres": "kilometers",
+    "colour": "color",
+    "colours": "colors",
+    "coloured": "colored",
+    "favourite": "favorite",
+    "favourites": "favorites",
+    "behaviour": "behavior",
+    "behaviours": "behaviors",
+    "rumour": "rumor",
+    "rumours": "rumors",
+    "humour": "humor",
+    "honour": "honor",
+    "neighbour": "neighbor",
+    "neighbours": "neighbors",
+    "centre": "center",
+    "centres": "centers",
+    "theatre": "theater",
+    "realise": "realize",
+    "realised": "realized",
+    "realising": "realizing",
+    "apologise": "apologize",
+    "apologised": "apologized",
+    "apologising": "apologizing",
+    "organise": "organize",
+    "organised": "organized",
+    "recognise": "recognize",
+    "recognised": "recognized",
+    "travelling": "traveling",
+    "cancelled": "canceled",
+    "defence": "defense",
+    "offence": "offense",
+    "practise": "practice",
+    "licence": "license",
+}
+
+NUMBER_WORD_MAP = {
+    "zero": 0, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+    "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+    "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14, "fifteen": 15,
+    "sixteen": 16, "seventeen": 17, "eighteen": 18, "nineteen": 19,
+    "twenty": 20, "thirty": 30, "forty": 40, "fifty": 50,
+    "sixty": 60, "seventy": 70, "eighty": 80, "ninety": 90,
+    "first": 1, "second": 2, "third": 3, "fourth": 4, "fifth": 5,
+    "sixth": 6, "seventh": 7, "eighth": 8, "ninth": 9, "tenth": 10,
+}
+TENS_WORDS = {"twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"}
+ONES_WORDS = {"one", "two", "three", "four", "five", "six", "seven", "eight", "nine"}
+MULTIPLIER_WORDS = {"hundred": 100, "thousand": 1000, "million": 1_000_000}
+ONE_PRONOUN_PREFIXES = {
+    "no", "some", "any", "every", "that", "this", "the", "which",
+    "another", "each", "either", "neither", "only", "someone", "anyone", "everyone",
+}
+GENERIC_SPEAKER_ROLES = {
+    "big brother", "bb", "narrator", "announcer", "audience",
+    "housemates", "housemate", "all", "others", "man", "woman", "unknown",
+}
+
 STOP_AFFINITY_WORDS = STOP_SHINGLE_WORDS | {
     "this", "with", "have", "from", "they", "them", "their", "there", "what",
     "when", "where", "which", "would", "could", "should", "about", "going",
@@ -147,6 +218,11 @@ STOP_AFFINITY_WORDS = STOP_SHINGLE_WORDS | {
     "house", "housemates", "guys", "everyone", "people", "thing", "things",
     "time", "right", "actually", "literally", "basically", "sorry", "thank",
 }
+
+BOILERPLATE_PREFIX_RE = re.compile(
+    r"^(?:this is big brother|housemates)\b[\s,.:;-]*",
+    re.IGNORECASE,
+)
 
 BOILERPLATE_ANCHOR_RE = re.compile(
     r"^(?:this is big brother|housemates|all housemates to the \w+|"
@@ -252,12 +328,165 @@ def fmt_sec_compact(val: float) -> str:
 
 def normalize_text(text: str) -> str:
     t = text.replace("¤", "$").lower()
-    t = re.sub(r"[^a-z0-9'\s]+", " ", t)
-    return " ".join(t.split())
+    t = re.sub(r"['’]", "", t)
+    t = re.sub(r"[^a-z0-9\s]+", " ", t)
+    toks = [SPELLING_CANONICAL_MAP.get(w, w) for w in t.split()]
+    return " ".join(toks)
 
 
 def tokenize(text: str) -> list[str]:
     return WORD_RE.findall(normalize_text(text))
+
+
+def extract_numbers(norm_text: str) -> set[int]:
+    """
+    Extracts canonical integer quantities from normalized text so '30 centimeters'
+    vs 'five centimetres' resolves to {30} vs {5}, while '50 000' vs '50,000'
+    and 'five' vs '5' resolve to the same integer.
+    """
+    collapsed = re.sub(
+        r"\b(\d{1,3}(?:\s+\d{3})+)\b",
+        lambda m: m.group(1).replace(" ", ""),
+        norm_text,
+    )
+    toks = collapsed.split()
+    nums: set[int] = set()
+    i = 0
+    n = len(toks)
+    while i < n:
+        tok = toks[i]
+        if tok.isdigit():
+            val = int(tok)
+            if i + 1 < n and toks[i + 1] in MULTIPLIER_WORDS:
+                val *= MULTIPLIER_WORDS[toks[i + 1]]
+                i += 1
+            nums.add(val)
+            i += 1
+            continue
+        if tok in NUMBER_WORD_MAP:
+            # Skip pronoun 'one' ('no one', 'that one', 'the one', etc.)
+            if tok == "one" and i > 0 and toks[i - 1] in ONE_PRONOUN_PREFIXES:
+                i += 1
+                continue
+            val = NUMBER_WORD_MAP[tok]
+            if tok in TENS_WORDS and i + 1 < n and toks[i + 1] in ONES_WORDS:
+                val += NUMBER_WORD_MAP[toks[i + 1]]
+                i += 1
+            if i + 1 < n and toks[i + 1] in MULTIPLIER_WORDS:
+                mult = MULTIPLIER_WORDS[toks[i + 1]]
+                val *= mult
+                i += 1
+                if mult == 100 and i + 1 < n:
+                    j = i + 1
+                    if toks[j] == "and" and j + 1 < n:
+                        j += 1
+                    if toks[j] in NUMBER_WORD_MAP:
+                        val += NUMBER_WORD_MAP[toks[j]]
+                        i = j
+                        if toks[j] in TENS_WORDS and i + 1 < n and toks[i + 1] in ONES_WORDS:
+                            val += NUMBER_WORD_MAP[toks[i + 1]]
+                            i += 1
+            nums.add(val)
+            i += 1
+            continue
+        i += 1
+    return nums
+
+
+def has_number_conflict(norm_a: str, norm_b: str) -> bool:
+    """True when both cues express explicit numeric quantities that are completely disjoint."""
+    na = extract_numbers(norm_a)
+    nb = extract_numbers(norm_b)
+    if not na or not nb:
+        return False
+    return na.isdisjoint(nb)
+
+
+def _edit_dist_le2(a: str, b: str) -> bool:
+    if abs(len(a) - len(b)) > 2:
+        return False
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        curr = [i] + [0] * len(b)
+        for j, cb in enumerate(b, 1):
+            cost = 0 if ca == cb else 1
+            curr[j] = min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost)
+        prev = curr
+    return prev[-1] <= 2
+
+
+def names_equivalent(a: str, b: str) -> bool:
+    """Whisper-tolerant housemate name matching (e.g. Tahlia/Talia, Kyrah/Kyra, Matty/Maddy)."""
+    a_l, b_l = a.lower(), b.lower()
+    if a_l == b_l:
+        return True
+    ratio = (
+        float(rf_fuzz.ratio(a_l, b_l)) / 100.0
+        if (HAS_RAPIDFUZZ and rf_fuzz is not None)
+        else difflib.SequenceMatcher(None, a_l, b_l).ratio()
+    )
+    if ratio >= 0.78:
+        return True
+    if len(a_l) == len(b_l) and len(a_l) >= 5 and a_l[0] == b_l[0] and _edit_dist_le2(a_l, b_l):
+        return True
+    return False
+
+
+def collect_known_cast_names(
+    live_cues: list[LiveCue],
+    ep_cues_by_idx: dict[int, dict[str, Any]] | None = None,
+) -> set[str]:
+    """Harvests single-word housemate names from [Speaker] tags across livestream and episode cues."""
+    names: set[str] = set()
+    for lc in live_cues:
+        spk = (lc.speaker or "").strip().lower()
+        if spk and spk not in GENERIC_SPEAKER_ROLES and " " not in spk and len(spk) >= 3:
+            names.add(re.sub(r"[^a-z]", "", spk))
+    if ep_cues_by_idx:
+        for ec in ep_cues_by_idx.values():
+            spk = (ec.get("speaker") or "").strip().lower()
+            if spk and spk not in GENERIC_SPEAKER_ROLES and " " not in spk and len(spk) >= 3:
+                names.add(re.sub(r"[^a-z]", "", spk))
+    return {n for n in names if len(n) >= 3}
+
+
+def extract_mentioned_cast(norm_text: str, cast_names: set[str]) -> set[str]:
+    """Finds known cast names (including close Whisper spelling variants) mentioned inside cue text."""
+    if not cast_names:
+        return set()
+    mentioned: set[str] = set()
+    for tok in norm_text.split():
+        if len(tok) < 3 or tok in STOP_CONTENT_WORDS:
+            continue
+        base = tok[:-1] if (tok.endswith("s") and len(tok) >= 4 and tok not in cast_names) else tok
+        for cand in (tok, base):
+            if cand in cast_names:
+                mentioned.add(cand)
+                break
+            for cn in cast_names:
+                if names_equivalent(cand, cn):
+                    mentioned.add(cn)
+                    break
+            else:
+                continue
+            break
+    return mentioned
+
+
+def has_cast_name_conflict(norm_a: str, norm_b: str, cast_names: set[str]) -> bool:
+    """True when both cues explicitly name housemates and zero mentioned names match."""
+    if not cast_names:
+        return False
+    na = extract_mentioned_cast(norm_a, cast_names)
+    nb = extract_mentioned_cast(norm_b, cast_names)
+    if not na or not nb:
+        return False
+    return not any(names_equivalent(x, y) for x in na for y in nb)
+
+
+def strip_boilerplate_prefix(norm: str) -> str:
+    """Strips leading PA prefixes ('this is big brother', 'housemates') while preserving substantive content."""
+    return BOILERPLATE_PREFIX_RE.sub("", norm).strip()
 
 
 def make_shingles(tokens: list[str], n: int = 3) -> list[str]:
@@ -270,6 +499,32 @@ def make_shingles(tokens: list[str], n: int = 3) -> list[str]:
             continue
         out.append(" ".join(gram))
     return out
+
+
+def make_fallback_shingles(tokens: list[str]) -> list[str]:
+    """2-grams and skip-1 bigrams (w[i] _ w[i+2]) to survive single-word Whisper drift."""
+    out = make_shingles(tokens, n=2)
+    for i in range(len(tokens) - 2):
+        a, b = tokens[i], tokens[i + 2]
+        if a in STOP_SHINGLE_WORDS and b in STOP_SHINGLE_WORDS:
+            continue
+        out.append(f"{a} _ {b}")
+    return out
+
+
+def build_fallback_shingle_index(live_cues: list[LiveCue]) -> dict[str, list[int]]:
+    """Builds a pruned 2-gram + skip-1-bigram index over livestream cues for Whisper-drift fallback."""
+    fb_index: dict[str, list[int]] = defaultdict(list)
+    for lc in live_cues:
+        stripped = strip_boilerplate_prefix(lc.norm_text)
+        toks = tokenize(stripped) if stripped else lc.tokens
+        shingles = set(make_fallback_shingles(toks))
+        if stripped and stripped != lc.norm_text:
+            shingles.update(make_fallback_shingles(lc.tokens))
+        for sh in shingles:
+            fb_index[sh].append(lc.idx)
+    max_df = max(25, len(live_cues) // 200)
+    return {k: v for k, v in fb_index.items() if len(v) <= max_df}
 
 
 def fuzzy_score(a: str, b: str) -> float:
@@ -1165,13 +1420,148 @@ def load_livestream_cues(
                     tokens=toks,
                 )
             )
-            for sh in set(make_shingles(toks, n=3)):
+            shingles_3 = set(make_shingles(toks, n=3))
+            stripped_norm = strip_boilerplate_prefix(norm)
+            if stripped_norm and stripped_norm != norm:
+                shingles_3.update(make_shingles(tokenize(stripped_norm), n=3))
+            for sh in shingles_3:
                 shingle_index[sh].append(idx)
 
     # Prune overly frequent boilerplate shingles so matching stays fast and sharp
     max_df = max(25, len(live_cues) // 250)
     pruned = {k: v for k, v in shingle_index.items() if len(v) <= max_df}
     return live_cues, pruned
+
+
+def _has_enough_content_words(tokens: list[str], min_content_words: int = 2) -> bool:
+    return len({tok for tok in tokens if tok not in STOP_CONTENT_WORDS}) >= min_content_words
+
+
+def _is_big_brother_ep_cue(ec: dict[str, Any]) -> bool:
+    if ec.get("is_big_brother"):
+        return True
+    spk = (ec.get("speaker") or ec.get("redbee_speaker") or "").strip().lower()
+    if spk in {"big brother", "bb"}:
+        return True
+    raw = (ec.get("text") or "").strip()
+    return bool(BOILERPLATE_PREFIX_RE.match(raw))
+
+
+def _is_big_brother_live_cue(lc: LiveCue) -> bool:
+    spk = (lc.speaker or "").strip().lower()
+    if spk in {"big brother", "bb"}:
+        return True
+    return bool(BOILERPLATE_PREFIX_RE.match(lc.norm_text))
+
+
+def _build_ep_search_units(
+    scene_cues: list[dict[str, Any]],
+    max_merge_gap: float = 2.0,
+    min_content_words: int = 2,
+) -> list[tuple[float, tuple[int, ...], str, list[str], str, bool]]:
+    """
+    Builds 1-cue and adjacent 2-cue merged search units from episode cues so
+    Whisper cue-splitting differences between broadcast and livestream still match.
+    Returns tuples of (start_sec, cue_indices_tuple, clean_norm, tokens, speaker_lower, is_bb).
+    """
+    spoken = [
+        ec for ec in scene_cues
+        if not (
+            ec.get("is_sdh_only")
+            or ec.get("is_narrator")
+            or ec.get("is_recap")
+            or ec.get("is_ad_replay")
+        )
+    ]
+    units: list[tuple[float, tuple[int, ...], str, list[str], str, bool]] = []
+    for i, ec in enumerate(spoken):
+        raw_norm = normalize_text(ec.get("text") or "")
+        norm = strip_boilerplate_prefix(raw_norm)
+        toks = tokenize(norm)
+        spk = (ec.get("speaker") or "").lower()
+        is_bb = _is_big_brother_ep_cue(ec)
+        if (
+            len(toks) >= 4
+            and _has_enough_content_words(toks, min_content_words)
+            and not BOILERPLATE_ANCHOR_RE.fullmatch(norm)
+        ):
+            units.append((float(ec["start"]), (int(ec["idx"]),), norm, toks, spk, is_bb))
+
+        if i + 1 < len(spoken):
+            nxt = spoken[i + 1]
+            if (float(nxt["start"]) - float(ec["end"])) <= max_merge_gap:
+                comb_raw = normalize_text(f"{ec.get('text') or ''} {nxt.get('text') or ''}")
+                comb_norm = strip_boilerplate_prefix(comb_raw)
+                comb_toks = tokenize(comb_norm)
+                comb_bb = is_bb and _is_big_brother_ep_cue(nxt)
+                if (
+                    4 <= len(comb_toks) <= 22
+                    and _has_enough_content_words(comb_toks, min_content_words)
+                    and not BOILERPLATE_ANCHOR_RE.fullmatch(comb_norm)
+                ):
+                    units.append(
+                        (
+                            float(ec["start"]),
+                            (int(ec["idx"]), int(nxt["idx"])),
+                            comb_norm,
+                            comb_toks,
+                            spk,
+                            comb_bb,
+                        )
+                    )
+    return units
+
+
+def _score_live_candidate(
+    ep_norm: str,
+    ep_tok_len: int,
+    ep_spk: str,
+    live_cues: list[LiveCue],
+    l_idx: int,
+    max_merge_gap: float = 2.0,
+    cast_names: set[str] | None = None,
+) -> tuple[float, str | None]:
+    """
+    Scores an episode unit against a livestream cue, also checking boilerplate-stripped
+    text and adjacent split livestream cues (within max_merge_gap seconds in same chunk).
+    Returns (score, conflict_reason) where conflict_reason is 'number', 'cast_name', or None.
+    """
+    lc = live_cues[l_idx]
+    candidates: list[str] = [lc.norm_text]
+    lc_stripped = strip_boilerplate_prefix(lc.norm_text)
+    if lc_stripped and lc_stripped != lc.norm_text:
+        candidates.append(lc_stripped)
+
+    # If livestream Whisper split a single episode sentence across two adjacent cues
+    if len(lc.tokens) < ep_tok_len:
+        if l_idx + 1 < len(live_cues):
+            nxt = live_cues[l_idx + 1]
+            if (
+                nxt.chunk_name == lc.chunk_name
+                and 0.0 <= (nxt.wall_dt - lc.end_dt).total_seconds() <= max_merge_gap
+                and (len(lc.tokens) + len(nxt.tokens)) <= ep_tok_len + 8
+            ):
+                candidates.append(strip_boilerplate_prefix(f"{lc.norm_text} {nxt.norm_text}"))
+        if l_idx - 1 >= 0:
+            prev = live_cues[l_idx - 1]
+            if (
+                prev.chunk_name == lc.chunk_name
+                and 0.0 <= (lc.wall_dt - prev.end_dt).total_seconds() <= max_merge_gap
+                and (len(prev.tokens) + len(lc.tokens)) <= ep_tok_len + 8
+            ):
+                candidates.append(strip_boilerplate_prefix(f"{prev.norm_text} {lc.norm_text}"))
+
+    best_text = max(candidates, key=lambda cand: fuzzy_score(ep_norm, cand))
+    sc = fuzzy_score(ep_norm, best_text)
+    if ep_spk and lc.speaker and ep_spk == lc.speaker.lower():
+        sc += 6.0
+    sc = min(100.0, sc)
+
+    if has_number_conflict(ep_norm, best_text):
+        return (sc, "number")
+    if cast_names and has_cast_name_conflict(ep_norm, best_text, cast_names):
+        return (sc, "cast_name")
+    return (sc, None)
 
 
 def match_scene_to_livestream(
@@ -1182,91 +1572,235 @@ def match_scene_to_livestream(
     min_cue_score: float = 72.0,
     min_match_cues: int = 3,
     max_live_cluster_sec: float = 1500.0,
+    fallback_index: dict[str, list[int]] | None = None,
+    cast_names: set[str] | None = None,
+    min_mono_ratio: float = 0.60,
 ) -> dict[str, Any] | None:
     """
-    Matches an episode scene's spoken cues against livestream cues via shingle
-    retrieval + RapidFuzz scoring + monotonic temporal clustering.
+    Matches an episode scene's spoken cues against livestream cues via 3-gram +
+    2-gram/skip-bigram fallback retrieval, 1-to-2 cue window scoring, number and
+    cast-name conflict guards, top-K candidate retention, monotonic temporal
+    clustering, contradicted-boundary / isolated-PA / outlier-tail trimming,
+    and PA-template-only scene rejection.
     """
     if not live_cues:
         return None
 
-    # Gather candidate (ep_cue_time, live_cue_idx, score, ep_idx) hits
-    hits: list[tuple[float, int, float, int]] = []
+    # Gather candidate (ep_cue_time, live_cue_idx, score, ep_cue_indices_tuple, is_bb) hits
+    hits: list[tuple[float, int, float, tuple[int, ...], bool]] = []
+    # Track high-similarity template pairs rejected due to number/cast-name conflicts
+    # (ep_cue_time, live_dt, conflict_reason)
+    conflicts: list[tuple[float, datetime, str]] = []
+
     scene_cues = [ep_cues_by_idx[i] for i in scene["cue_indices"] if i in ep_cues_by_idx]
+    ep_units = _build_ep_search_units(scene_cues)
+    lazy_fb_index: dict[str, list[int]] | None = fallback_index
+    resolved_cast = (
+        cast_names
+        if cast_names is not None
+        else collect_known_cast_names(live_cues, ep_cues_by_idx)
+    )
 
-    for ec in scene_cues:
-        if ec.get("is_sdh_only") or ec.get("is_narrator") or ec.get("is_recap") or ec.get("is_ad_replay"):
-            continue
-        norm = normalize_text(ec.get("text") or "")
-        toks = tokenize(norm)
-        if len(toks) < 4 or BOILERPLATE_ANCHOR_RE.match(norm):
-            continue
-
-        # Collect candidate live cue indices sharing at least one 3-word shingle
+    for ep_start, ep_idx_tuple, norm, toks, ep_spk, ep_is_bb in ep_units:
+        # 1. Primary 3-gram shingle lookup
         cand_counts: Counter[int] = Counter()
         for sh in make_shingles(toks, n=3):
             for l_idx in shingle_index.get(sh, ()):
-                cand_counts[l_idx] += 1
+                cand_counts[l_idx] += 2
+
+        # 2. Fallback 2-gram + skip-1-bigram lookup when 3-grams miss or cue is short
+        if not cand_counts or len(toks) <= 7:
+            if lazy_fb_index is None:
+                lazy_fb_index = build_fallback_shingle_index(live_cues)
+            for sh in make_fallback_shingles(toks):
+                for l_idx in lazy_fb_index.get(sh, ()):
+                    cand_counts[l_idx] += 1
+
         if not cand_counts:
             continue
 
-        ep_spk = (ec.get("speaker") or "").lower()
-        top_cands = [l_idx for l_idx, _ in cand_counts.most_common(12)]
-        best_l_idx = -1
-        best_score = 0.0
+        top_cands = [l_idx for l_idx, _ in cand_counts.most_common(16)]
+        scored_cands: list[tuple[float, int, bool]] = []
         for l_idx in top_cands:
-            lc = live_cues[l_idx]
-            sc = fuzzy_score(norm, lc.norm_text)
-            if ep_spk and lc.speaker and ep_spk == lc.speaker.lower():
-                sc += 6.0
-            if sc > best_score:
-                best_score = sc
-                best_l_idx = l_idx
+            sc, conflict = _score_live_candidate(
+                norm, len(toks), ep_spk, live_cues, l_idx, cast_names=resolved_cast
+            )
+            if conflict is not None:
+                if sc >= min_cue_score:
+                    conflicts.append((ep_start, live_cues[l_idx].wall_dt, conflict))
+                continue
+            if sc >= min_cue_score:
+                is_bb_hit = ep_is_bb or _is_big_brother_live_cue(live_cues[l_idx])
+                scored_cands.append((sc, l_idx, is_bb_hit))
 
-        if best_l_idx >= 0 and best_score >= min_cue_score:
-            hits.append((float(ec["start"]), best_l_idx, min(100.0, best_score), int(ec["idx"])))
+        scored_cands.sort(reverse=True)
+        for sc, l_idx, is_bb_hit in scored_cands[:3]:
+            hits.append((ep_start, l_idx, sc, ep_idx_tuple, is_bb_hit))
 
     if len(hits) < 2:
         return None
 
+    # Also detect short cast-name conflicts on adjacent cues inside the scene
+    # (e.g., "[Big Brother] Austin and Anita." vs "[Big Brother] Talia and Matthew.")
+    if resolved_cast:
+        short_name_ep = []
+        for ec in scene_cues:
+            if ec.get("is_sdh_only") or ec.get("is_narrator"):
+                continue
+            en = strip_boilerplate_prefix(normalize_text(ec.get("text") or ""))
+            e_names = extract_mentioned_cast(en, resolved_cast)
+            if e_names and len(en.split()) <= 6:
+                short_name_ep.append((float(ec["start"]), en, e_names))
+    else:
+        short_name_ep = []
+
     # Cluster hits by livestream wall-clock time (sliding window of max_live_cluster_sec)
     hits_by_live = sorted(hits, key=lambda h: live_cues[h[1]].wall_dt)
-    best_cluster: list[tuple[float, int, float, int]] = []
+    best_cluster: list[tuple[float, int, float, tuple[int, ...], bool]] = []
     best_cluster_weight = 0.0
 
     for i in range(len(hits_by_live)):
         t0 = live_cues[hits_by_live[i][1]].wall_dt
-        cluster: list[tuple[float, int, float, int]] = []
+        raw_window: list[tuple[float, int, float, tuple[int, ...], bool]] = []
         for j in range(i, len(hits_by_live)):
             if (live_cues[hits_by_live[j][1]].wall_dt - t0).total_seconds() > max_live_cluster_sec:
                 break
-            cluster.append(hits_by_live[j])
+            raw_window.append(hits_by_live[j])
 
-        # Enforce distinct live cues and check monotonicity with episode timestamps
-        uniq_live = len({h[1] for h in cluster})
-        if uniq_live < 2:
+        # Enforce strictly distinct episode cues and livestream cues inside the cluster
+        # (prefer highest score, then tighter 1-cue units over 2-cue merged units)
+        ranked_window = sorted(
+            raw_window,
+            key=lambda h: (round(h[2], 2), -len(h[3])),
+            reverse=True,
+        )
+        cluster: list[tuple[float, int, float, tuple[int, ...], bool]] = []
+        used_ep_cues: set[int] = set()
+        used_live_cues: set[int] = set()
+        for h in ranked_window:
+            if h[1] in used_live_cues or any(ei in used_ep_cues for ei in h[3]):
+                continue
+            used_live_cues.add(h[1])
+            used_ep_cues.update(h[3])
+            cluster.append(h)
+
+        uniq_live = len(cluster)
+        if uniq_live < min_match_cues:
             continue
+
         by_ep = sorted(cluster, key=lambda h: h[0])
         mono_pairs = sum(
             1 for a, b in zip(by_ep, by_ep[1:])
             if live_cues[b[1]].wall_dt >= live_cues[a[1]].wall_dt - timedelta(seconds=15)
         )
         mono_ratio = (mono_pairs + 1) / float(max(1, len(by_ep)))
-        avg_sc = sum(h[2] for h in cluster) / float(len(cluster))
+        if mono_ratio < min_mono_ratio:
+            continue
+
+        # Reject extreme episode-expansion catchphrase collisions (e.g. 4 min ep matching 10s live)
+        ep_span_w = max(h[0] for h in cluster) - min(h[0] for h in cluster)
+        live_span_w = (
+            max(live_cues[h[1]].end_dt for h in cluster)
+            - min(live_cues[h[1]].wall_dt for h in cluster)
+        ).total_seconds()
+        if ep_span_w > 180.0 and live_span_w < 20.0:
+            continue
+
         weight = sum(h[2] for h in cluster) * (0.5 + 0.5 * mono_ratio)
-        if weight > best_cluster_weight and uniq_live >= min_match_cues:
+        if weight > best_cluster_weight:
             best_cluster_weight = weight
             best_cluster = cluster
 
     if not best_cluster:
         return None
 
-    # Trim extreme outlier tails if a single stray hit stretched the cluster by > 8 min
+    # Trim stray head/tail hits:
+    #   1) Extreme outlier gap > 480s
+    #   2) Separated from the next cue by a number/cast-name contradicted template cue
+    #   3) Isolated Big Brother PA cue separated by > 45s from the adjacent matched cue
+    def _has_conflict_between(
+        a_hit: tuple[float, int, float, tuple[int, ...], bool],
+        b_hit: tuple[float, int, float, tuple[int, ...], bool],
+    ) -> bool:
+        live_lo = min(live_cues[a_hit[1]].wall_dt, live_cues[b_hit[1]].wall_dt)
+        live_hi = max(live_cues[a_hit[1]].end_dt, live_cues[b_hit[1]].end_dt)
+        ep_lo = min(a_hit[0], b_hit[0]) - 2.0
+        ep_hi = max(a_hit[0], b_hit[0]) + 2.0
+        for c_ep, c_live, _ in conflicts:
+            if live_lo <= c_live <= live_hi and ep_lo <= c_ep <= ep_hi:
+                return True
+        return False
+
     best_cluster.sort(key=lambda h: live_cues[h[1]].wall_dt)
+    pa_trimmed = 0
+    while len(best_cluster) > min_match_cues:
+        head_gap = (
+            live_cues[best_cluster[1][1]].wall_dt - live_cues[best_cluster[0][1]].wall_dt
+        ).total_seconds()
+        tail_gap = (
+            live_cues[best_cluster[-1][1]].wall_dt - live_cues[best_cluster[-2][1]].wall_dt
+        ).total_seconds()
+
+        trim_head = (
+            head_gap > 480.0
+            or _has_conflict_between(best_cluster[0], best_cluster[1])
+            or (best_cluster[0][4] and head_gap > 45.0)
+        )
+        trim_tail = (
+            tail_gap > 480.0
+            or _has_conflict_between(best_cluster[-2], best_cluster[-1])
+            or (best_cluster[-1][4] and tail_gap > 45.0)
+        )
+        if trim_head and (not trim_tail or head_gap >= tail_gap):
+            if best_cluster[0][4]:
+                pa_trimmed += 1
+            best_cluster.pop(0)
+        elif trim_tail:
+            if best_cluster[-1][4]:
+                pa_trimmed += 1
+            best_cluster.pop()
+        else:
+            break
+
+    # PA-template-only cluster guard: if ALL matched hits are Big Brother PA lines,
+    # reject when a number or cast-name conflict sits right next to the cluster (±20s)
+    if all(h[4] for h in best_cluster):
+        cl_live_s = live_cues[best_cluster[0][1]].wall_dt - timedelta(seconds=20)
+        cl_live_e = live_cues[best_cluster[-1][1]].end_dt + timedelta(seconds=20)
+        cl_ep_s = min(h[0] for h in best_cluster) - 20.0
+        cl_ep_e = max(h[0] for h in best_cluster) + 20.0
+        if any(
+            cl_live_s <= c_live <= cl_live_e and cl_ep_s <= c_ep <= cl_ep_e
+            for c_ep, c_live, _ in conflicts
+        ):
+            return None
+        if short_name_ep:
+            nearby_live_names: set[str] = set()
+            for lc in live_cues:
+                if cl_live_s <= lc.wall_dt <= cl_live_e and len(lc.tokens) <= 6:
+                    nearby_live_names.update(extract_mentioned_cast(lc.norm_text, resolved_cast))
+            if nearby_live_names:
+                nearby_ep_names: set[str] = set()
+                for s_ep, _, e_names in short_name_ep:
+                    if cl_ep_s <= s_ep <= cl_ep_e:
+                        nearby_ep_names.update(e_names)
+                if nearby_ep_names and not any(
+                    names_equivalent(a, b) for a in nearby_ep_names for b in nearby_live_names
+                ):
+                    return None
+
     live_dts = [live_cues[h[1]].wall_dt for h in best_cluster]
     live_ends = [live_cues[h[1]].end_dt for h in best_cluster]
     live_start_dt = min(live_dts)
     live_end_dt = max(live_ends)
+
+    max_internal_gap = max(
+        (
+            (live_cues[b[1]].wall_dt - live_cues[a[1]].end_dt).total_seconds()
+            for a, b in zip(best_cluster, best_cluster[1:])
+        ),
+        default=0.0,
+    )
 
     # Calculate livestream speech duration inside [live_start_dt, live_end_dt] for --keep-extended
     live_speech_sec = sum(
@@ -1277,6 +1811,7 @@ def match_scene_to_livestream(
     ep_speech_sec = float(scene.get("speech_sec") or 0.0)
     coverage_ratio = round(ep_speech_sec / max(1.0, live_speech_sec), 3)
     avg_conf = round(sum(h[2] for h in best_cluster) / float(len(best_cluster)), 1)
+    has_wide_gap = bool(max_internal_gap > 240.0 and coverage_ratio < 0.35)
 
     matched_cue_spans = [
         {
@@ -1298,9 +1833,11 @@ def match_scene_to_livestream(
         "live_coverage_ratio": coverage_ratio,
         "matched_cue_count": len(best_cluster),
         "confidence": avg_conf,
+        "max_internal_live_gap_sec": round(max(0.0, max_internal_gap), 1),
+        "has_wide_live_gap": has_wide_gap,
+        "pa_boundary_trimmed": pa_trimmed,
         "matched_cue_spans": matched_cue_spans,
     }
-
 
 def _starts_with_boundary_cue(
     cue_indices: list[int],
@@ -1425,6 +1962,8 @@ def _find_weak_live_hint(
     t_before: datetime,
     t_after: datetime,
     min_score: float = 86.0,
+    fallback_index: dict[str, list[int]] | None = None,
+    cast_names: set[str] | None = None,
 ) -> datetime | None:
     """
     Looks for 1-2 high-confidence livestream cue matches strictly inside [t_before, t_after]
@@ -1437,9 +1976,9 @@ def _find_weak_live_hint(
         ec = ep_cues_by_idx.get(idx)
         if not ec or ec.get("is_sdh_only") or ec.get("is_narrator") or ec.get("is_recap") or ec.get("is_ad_replay"):
             continue
-        norm = normalize_text(ec.get("text") or "")
+        norm = strip_boilerplate_prefix(normalize_text(ec.get("text") or ""))
         toks = tokenize(norm)
-        if len(toks) < 4 or BOILERPLATE_ANCHOR_RE.match(norm):
+        if len(toks) < 4 or BOILERPLATE_ANCHOR_RE.fullmatch(norm):
             continue
         non_stop = {w for w in toks if w not in STOP_SHINGLE_WORDS and len(w) >= 3}
         if len(non_stop) < 2:
@@ -1450,7 +1989,13 @@ def _find_weak_live_hint(
             for l_idx in shingle_index.get(sh, ()):
                 lc = live_cues[l_idx]
                 if t_before <= lc.wall_dt <= t_after:
-                    cand_counts[l_idx] += 1
+                    cand_counts[l_idx] += 2
+        if not cand_counts and fallback_index is not None:
+            for sh in make_fallback_shingles(toks):
+                for l_idx in fallback_index.get(sh, ()):
+                    lc = live_cues[l_idx]
+                    if t_before <= lc.wall_dt <= t_after:
+                        cand_counts[l_idx] += 1
         if not cand_counts:
             continue
 
@@ -1459,9 +2004,11 @@ def _find_weak_live_hint(
         best_dt: datetime | None = None
         for l_idx, _ in cand_counts.most_common(8):
             lc = live_cues[l_idx]
-            sc = fuzzy_score(norm, lc.norm_text)
-            if ep_spk and lc.speaker and ep_spk == lc.speaker.lower():
-                sc += 5.0
+            sc, conflict = _score_live_candidate(
+                norm, len(toks), ep_spk, live_cues, l_idx, cast_names=cast_names
+            )
+            if conflict is not None:
+                continue
             if sc > best_sc:
                 best_sc = sc
                 best_dt = lc.wall_dt
@@ -1472,7 +2019,6 @@ def _find_weak_live_hint(
         return None
     return max(hits, key=lambda x: x[0])[1]
 
-
 def align_episode_to_livestream(
     sidecar: dict[str, Any],
     live_chunks: list[LiveChunkInfo],
@@ -1482,12 +2028,14 @@ def align_episode_to_livestream(
     ep_start_override: datetime | None = None,
 ) -> dict[str, Any]:
     live_cues, shingle_index = load_livestream_cues(live_chunks)
+    fallback_index = build_fallback_shingle_index(live_cues)
+    ep_cues_by_idx = {int(c["idx"]): c for c in sidecar["cues"]}
+    cast_names = collect_known_cast_names(live_cues, ep_cues_by_idx)
     print(
         f"[Align] Indexed {len(live_cues)} livestream cue(s) across "
         f"{len(live_chunks)} chunk(s) and {len(mute_gaps)} mute/gap window(s)."
     )
 
-    ep_cues_by_idx = {int(c["idx"]): c for c in sidecar["cues"]}
     plan: list[dict[str, Any]] = []
 
     scene_cue_indices: dict[int, list[int]] = {
@@ -1524,6 +2072,8 @@ def align_episode_to_livestream(
                 shingle_index,
                 min_cue_score=min_cue_score,
                 min_match_cues=min_match_cues,
+                fallback_index=fallback_index,
+                cast_names=cast_names,
             )
             if m is not None:
                 entry["status"] = "MATCHED_LIVE"
@@ -1629,7 +2179,14 @@ def align_episode_to_livestream(
                 scene_dur = max(10.0, float(plan[i]["ep_duration_sec"]))
 
                 hint_dt = _find_weak_live_hint(
-                    sc_cues, ep_cues_by_idx, live_cues, shingle_index, prev_slot_dt, max_dt
+                    sc_cues,
+                    ep_cues_by_idx,
+                    live_cues,
+                    shingle_index,
+                    prev_slot_dt,
+                    max_dt,
+                    fallback_index=fallback_index,
+                    cast_names=cast_names,
                 )
                 reason_tag = ""
                 if hint_dt is not None:
@@ -1783,8 +2340,12 @@ def print_alignment_table(alignment: dict[str, Any]) -> None:
             m = sc["match"]
             t_s = datetime.fromisoformat(m["live_start_iso"]).strftime("%m/%d %H:%M:%S")
             t_e = datetime.fromisoformat(m["live_end_iso"]).strftime("%H:%M:%S")
-            ooo = " [OOO]" if sc.get("out_of_order") else ""
-            target = f"LIVE {t_s}-{t_e} (c={m['confidence']:.0f},n={m['matched_cue_count']},cov={m['live_coverage_ratio']:.2f}){ooo}"
+            tags = ""
+            if sc.get("out_of_order"):
+                tags += " [OOO]"
+            if m.get("has_wide_live_gap"):
+                tags += " [WIDE_GAP]"
+            target = f"LIVE {t_s}-{t_e} (c={m['confidence']:.0f},n={m['matched_cue_count']},cov={m['live_coverage_ratio']:.2f}){tags}"
         else:
             ins = datetime.fromisoformat(sc["insert_dt_iso"]).strftime("%m/%d %H:%M:%S") if sc["insert_dt_iso"] else "N/A"
             target = f"INS {ins} [{sc['kind']}:{sc['placement_reason']}]"
@@ -2250,7 +2811,7 @@ def export_unseen_only(
         if not filter_moments.exists():
             print(f"[Error] --filter-moments file not found: {filter_moments}", file=sys.stderr)
             return 1
-        chunk_map = {c.name: c for c in collect_livestream_chunks(segments_dir, include_episode_chunks=False)}
+        chunk_map = {c.name: c for c in collect_livestream_chunks(segments_dir, include_episode_chunks=True)}
         out_lines: list[str] = [
             f"# Unseen-only filtered from {filter_moments.name} on {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
             f"# Excluded episodes: {', '.join(p.name for p in align_paths)}",
@@ -2286,6 +2847,9 @@ def export_unseen_only(
                 continue
             parts = code.split(":", 1)
             cname = parts[0].strip()
+            if EPISODE_SCENE_CHUNK_RE.search(cname):
+                total_dropped += 1
+                continue
             ch = chunk_map.get(cname)
             if ch is None:
                 kept_slices.append(line)
