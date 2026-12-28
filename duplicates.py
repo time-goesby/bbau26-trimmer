@@ -89,6 +89,10 @@ GENERIC_SPEAKER_ROLES = {
     "housemates", "housemate", "all", "others", "man", "woman", "unknown",
 }
 
+COMMON_NON_NAME_WORDS = {
+    "heat", "health", "healthy", "aussie", "aussies", "marsh", "charity",
+}
+
 
 @dataclass
 class Chapter:
@@ -152,6 +156,8 @@ def extract_numbers(norm_text: str) -> set[int]:
         lambda m: m.group(1).replace(" ", ""),
         norm_text,
     )
+    collapsed = re.sub(r"\b(\d+)k\b", lambda m: str(int(m.group(1)) * 1000), collapsed)
+    collapsed = re.sub(r"\b(\d+)(?=[a-z])", r"\1 ", collapsed)
     toks = collapsed.split()
     nums: set[int] = set()
     i = 0
@@ -220,14 +226,17 @@ def names_equivalent(a: str, b: str) -> bool:
     a_l, b_l = a.lower(), b.lower()
     if a_l == b_l:
         return True
+    # Require same starting letter and length >= 4 for fuzzy matching (prevents ran->ryan, death->heath)
+    if len(a_l) < 4 or len(b_l) < 4 or a_l[0] != b_l[0]:
+        return False
     ratio = (
         float(fuzz.ratio(a_l, b_l)) / 100.0
         if HAS_RAPIDFUZZ
         else SequenceMatcher(None, a_l, b_l).ratio()
     )
-    if ratio >= 0.78:
+    if ratio >= 0.82:
         return True
-    if len(a_l) == len(b_l) and len(a_l) >= 5 and a_l[0] == b_l[0] and _edit_dist_le2(a_l, b_l):
+    if len(a_l) == len(b_l) and len(a_l) >= 6 and _edit_dist_le2(a_l, b_l):
         return True
     return False
 
@@ -248,9 +257,11 @@ def extract_mentioned_cast(norm_text: str, cast_names: set[str]) -> set[str]:
         return set()
     mentioned: set[str] = set()
     for tok in norm_text.split():
-        if len(tok) < 3 or tok in STOPWORDS:
+        if len(tok) < 3 or tok in STOPWORDS or tok in COMMON_NON_NAME_WORDS:
             continue
         base = tok[:-1] if (tok.endswith("s") and len(tok) >= 4 and tok not in cast_names) else tok
+        if base in STOPWORDS or base in COMMON_NON_NAME_WORDS:
+            continue
         for cand in (tok, base):
             if cand in cast_names:
                 mentioned.add(cand)

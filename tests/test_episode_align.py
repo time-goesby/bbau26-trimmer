@@ -1092,6 +1092,44 @@ class TestPass2HardeningMergeAndStitch(unittest.TestCase):
                 episode_align.normalize_text("five biscuits under the pillow"),
             )
         )
+        self.assertEqual(
+            episode_align.extract_numbers(episode_align.normalize_text("cut down to 5cm high")),
+            {5},
+        )
+        self.assertTrue(
+            episode_align.has_number_conflict(
+                episode_align.normalize_text("cut down to 30cm high"),
+                episode_align.normalize_text("cut down to 5cm high"),
+            )
+        )
+        self.assertFalse(
+            episode_align.has_number_conflict(
+                episode_align.normalize_text("cut down to 5cm high"),
+                episode_align.normalize_text("cut down to five centimetres high"),
+            )
+        )
+        self.assertEqual(
+            episode_align.extract_numbers(episode_align.normalize_text("we won 15k today")),
+            {15000},
+        )
+        self.assertFalse(
+            episode_align.has_number_conflict(
+                episode_align.normalize_text("we won 15k today"),
+                episode_align.normalize_text("we won $15,000 today"),
+            )
+        )
+        self.assertFalse(
+            episode_align.has_number_conflict(
+                episode_align.normalize_text("we won 50k today"),
+                episode_align.normalize_text("we won fifty thousand today"),
+            )
+        )
+        self.assertTrue(
+            episode_align.has_number_conflict(
+                episode_align.normalize_text("we won 15k today"),
+                episode_align.normalize_text("we won 50k today"),
+            )
+        )
 
         # 2. Day 10 Ch24 (30cm) vs Ch25 (5cm) scenario:
         #    - 30cm vs 5cm briefing is rejected by number conflict
@@ -1290,6 +1328,159 @@ class TestPass2HardeningMergeAndStitch(unittest.TestCase):
         self.assertIsNotNone(wm)
         self.assertTrue(wm["has_wide_live_gap"])
         self.assertGreater(wm["max_internal_live_gap_sec"], 240.0)
+        
+        # 5. Common English words do not false-match enrolled housemate names
+        self.assertEqual(
+            episode_align.extract_mentioned_cast(
+                episode_align.normalize_text(
+                    "ran into the heat heats for health healths and heaps of heavy aussie food heard by heart"
+                ),
+                {"ryan", "heath", "austin"},
+            ),
+            set(),
+        )
+        self.assertFalse(
+            episode_align.has_cast_name_conflict(
+                episode_align.normalize_text("get heaps of rice for health"),
+                episode_align.normalize_text("get lots of rice ebony"),
+                {"heath", "ebony"},
+            )
+        )
+
+
+    def test_19_shared_whisper_beam_vad_prompt_and_tight_cues_parity(self):
+        # 1. Shared Whisper beam_size=5, VAD params, and base prompt match across trimmer & episode_align
+        self.assertEqual(trimmer.DEFAULT_WHISPER_BEAM_SIZE, 5)
+        self.assertEqual(episode_align.DEFAULT_WHISPER_BEAM_SIZE, 5)
+        self.assertEqual(trimmer.WHISPER_VAD_PARAMETERS, episode_align.WHISPER_VAD_PARAMETERS)
+        self.assertEqual(trimmer.WHISPER_BASE_PROMPT, episode_align.WHISPER_BASE_PROMPT)
+
+        # CLI defaults & overrides
+        t_args_def, _ = trimmer.parse_pipeline_args([])
+        self.assertEqual(t_args_def.beam_size, 5)
+        self.assertFalse(t_args_def.allow_mixed_res)
+        t_args_custom, _ = trimmer.parse_pipeline_args(["--beam-size", "3", "--allow-mixed-res"])
+        self.assertEqual(t_args_custom.beam_size, 3)
+        self.assertTrue(t_args_custom.allow_mixed_res)
+
+        ea_args = episode_align.build_parser().parse_args(["--episode", "ep10"])
+        self.assertEqual(ea_args.beam_size, 5)
+
+        # 2. Cast-aware initial_prompt reads actor.json, voiceprint.npy, and samples/*.json; skips models/ and Big Brother
+        with tempfile.TemporaryDirectory() as td:
+            vp = Path(td) / "voice"
+            (vp / "models").mkdir(parents=True)
+            (vp / "big_brother").mkdir()
+            (vp / "big_brother" / "actor.json").write_text(json.dumps({"name": "Big Brother"}), encoding="utf-8")
+            (vp / "tahlia").mkdir()
+            (vp / "tahlia" / "actor.json").write_text(json.dumps({"name": "Tahlia"}), encoding="utf-8")
+            (vp / "kyrah").mkdir()
+            (vp / "kyrah" / "voiceprint.npy").write_bytes(b"0")
+            (vp / "anita" / "samples").mkdir(parents=True)
+            (vp / "anita" / "samples" / "anita_01.json").write_text("{}", encoding="utf-8")
+            (vp / "empty_folder").mkdir()
+
+            p_trim = trimmer.build_whisper_initial_prompt(vp)
+            p_ep = episode_align.build_whisper_initial_prompt(vp)
+            self.assertEqual(p_trim, p_ep)
+            self.assertIn("Housemates: Anita, Kyrah, Tahlia.", p_trim)
+            self.assertNotIn("empty_folder", p_trim)
+            self.assertNotIn("models", p_trim)
+
+            # Adding a sample JSON into an existing empty samples/ subdir invalidates trimmer's prompt cache
+            (vp / "marshy" / "samples").mkdir(parents=True)
+            p_before = trimmer.build_whisper_initial_prompt(vp)
+            self.assertNotIn("Marshy", p_before)
+            sample_file = vp / "marshy" / "samples" / "marshy_01.json"
+            sample_file.write_text("{}", encoding="utf-8")
+            import os as _os
+            st = (vp / "marshy" / "samples").stat()
+            _os.utime(vp / "marshy" / "samples", ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+            p_after = trimmer.build_whisper_initial_prompt(vp)
+            self.assertIn("Marshy", p_after)
+
+        # 3. episode_align._extract_tight_cues matches trimmer._extract_tight_cues on pause & punctuation splits
+        class _W:
+            def __init__(self, s, e, word):
+                self.start, self.end, self.word = s, e, word
+
+        class _Seg:
+            def __init__(self, words):
+                self.words = words
+                self.start = words[0].start
+                self.end = words[-1].end
+                self.text = "".join(w.word for w in words)
+
+        seg = _Seg([
+            _W(0.0, 0.3, "Keep"),
+            _W(0.32, 0.55, " me"),
+            _W(0.58, 0.90, " focused."),
+            # 0.30s post-punctuation gap (>= 0.25s) -> splits into separate cue
+            _W(1.20, 1.40, " I"),
+            _W(1.42, 1.65, " get"),
+            _W(1.68, 2.10, " distracted."),
+            # 0.85s gap (> 0.70s) -> splits again
+            _W(2.95, 3.30, " Definitely"),
+        ])
+        ea_cues = episode_align._extract_tight_cues([seg])
+        tr_cues = trimmer._extract_tight_cues([seg])
+        self.assertEqual(ea_cues, tr_cues)
+        self.assertEqual([c[2] for c in ea_cues], ["Keep me focused.", "I get distracted.", "Definitely"])
+
+    def test_20_trimmer_ad_apostrophe_fix_and_ep_chunk_guard(self):
+        # 1. Curly/dropped apostrophes still match ad phrases and tagline anchor backfills
+        self.assertEqual(trimmer._normalize_ad_text("I’m always watching!"), "im always watching")
+        self.assertEqual(trimmer._normalize_ad_text("Im always watching"), "im always watching")
+        self.assertEqual(trimmer._normalize_ad_text("Big Brother’s on!"), "big brothers on")
+
+        cues = [
+            {"start": 10.0, "end": 12.0, "text": "Big Brother’s on"},
+            {"start": 12.5, "end": 15.0, "text": "Sunday to Friday on 10!"},
+            {"start": 16.0, "end": 17.5, "text": "I’m always watching."},
+        ]
+        ad_idxs = trimmer._find_ad_cue_indices(cues)
+        self.assertEqual(ad_idxs, {0, 1, 2})
+
+        # 2. All _epNN_* chunks (_04, _head, _tail, _keep0) are skipped by process_pending_chunks_once() and _has_unprocessed_chunks()
+        with tempfile.TemporaryDirectory() as td:
+            seg_dir = Path(td) / "segments"
+            seg_dir.mkdir()
+            for ep_name in (
+                "chunk_20261104_144500_ep10_04.mp4",
+                "chunk_20261104_144500_ep10_head.mp4",
+                "chunk_20261104_144600_ep10_tail.mp4",
+                "chunk_20261104_144630_ep10_keep0.mp4",
+            ):
+                (seg_dir / ep_name).write_bytes(b"episode_scene")
+            live_chunk = seg_dir / "chunk_20261104_144400.mp4"
+            live_chunk.write_bytes(b"live_scene")
+
+            claimed: list[str] = []
+
+            def fake_process(p: Path):
+                claimed.append(p.name)
+
+            with (
+                patch.object(trimmer, "CHUNK_DIR", seg_dir),
+                patch.object(trimmer, "model", object()),
+                patch.object(trimmer, "processed_chunks", set()),
+                patch.object(trimmer, "in_progress_chunks", set()),
+                patch.object(trimmer, "process_chunk", side_effect=fake_process),
+            ):
+                prev_done = trimmer.producers_done_event.is_set()
+                trimmer.producers_done_event.set()
+                try:
+                    # Only live_chunk should be seen as unprocessed and processed; all _ep10_* chunks are ignored
+                    self.assertTrue(trimmer._has_unprocessed_chunks())
+                    trimmer.process_pending_chunks_once()
+                    self.assertEqual(claimed, ["chunk_20261104_144400.mp4"])
+
+                    # With live_chunk marked processed, remaining _ep10_* chunks must NOT keep _has_unprocessed_chunks True
+                    trimmer.processed_chunks.add("chunk_20261104_144400.mp4")
+                    self.assertFalse(trimmer._has_unprocessed_chunks())
+                finally:
+                    if not prev_done:
+                        trimmer.producers_done_event.clear()
 
 
 if __name__ == "__main__":

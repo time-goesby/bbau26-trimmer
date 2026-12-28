@@ -11,6 +11,7 @@ import signal
 import argparse
 import threading
 import subprocess
+from contextlib import nullcontext
 from collections import deque
 from pathlib import Path
 from datetime import datetime, timedelta
@@ -114,6 +115,117 @@ DEAD_MIN_CHARS_PER_SEC = 1.5
 
 # Hardware tuning for i5-9400F (6c/6t) + GTX 1060 3GB (Pascal NVENC) + 16GB RAM
 WHISPER_CPU_THREADS = int(os.getenv("WHISPER_CPU_THREADS", "4"))
+DEFAULT_WHISPER_BEAM_SIZE = int(os.getenv("WHISPER_BEAM_SIZE", "5"))
+EPISODE_SCENE_CHUNK_RE = re.compile(
+    r"_ep\d+(?:_(?:\d+|head|tail|keep\d+))?\.mp4$",
+    re.IGNORECASE,
+)
+
+WHISPER_BASE_PROMPT = (
+    "Big Brother, housemates, diary room, living area, eviction, nomination, garden."
+)
+WHISPER_VAD_PARAMETERS = {
+    "threshold": 0.32,
+    "min_silence_duration_ms": 200,
+    "max_speech_duration_s": 15,
+    "speech_pad_ms": 150,
+}
+_PROMPT_GENERIC_NAMES = {
+    "big brother", "bb", "narrator", "announcer", "audience",
+    "housemates", "housemate", "all", "others", "man", "woman", "unknown", "models",
+}
+_whisper_prompt_lock = threading.Lock()
+_whisper_prompt_cache: tuple[Path | None, tuple[tuple[str, int], ...], str] | None = None
+
+
+def collect_enrolled_cast_names(voiceprints_dir: Path | None) -> list[str]:
+    """Reads enrolled housemate display names from `voice/` for Whisper initial_prompt biasing."""
+    if voiceprints_dir is None or not voiceprints_dir.exists():
+        return []
+    seen: dict[str, str] = {}
+    for entry in sorted(voiceprints_dir.iterdir(), key=lambda p: p.name.lower()):
+        name_low = entry.name.lower()
+        if name_low.startswith((".", "_")) or name_low == "models":
+            continue
+        display_name: str | None = None
+        if entry.is_dir():
+            actor_json = entry / "actor.json"
+            if actor_json.is_file():
+                try:
+                    meta = json.loads(actor_json.read_text(encoding="utf-8"))
+                    for key in ("name", "display_name", "actor", "speaker"):
+                        val = str(meta.get(key) or "").strip()
+                        if val:
+                            display_name = val
+                            break
+                except Exception:
+                    pass
+            if display_name is None:
+                samples_dir = entry / "samples"
+                has_profile = (
+                    (entry / "voiceprint.npy").is_file()
+                    or any(entry.glob("*.npy"))
+                    or any(entry.glob("sample_*.json"))
+                    or (samples_dir.is_dir() and any(samples_dir.glob("*.json")))
+                )
+                if has_profile:
+                    display_name = entry.name.replace("_", " ").replace("-", " ").strip().title()
+        elif entry.is_file() and entry.suffix.lower() == ".npy":
+            display_name = entry.stem.replace("_", " ").replace("-", " ").strip().title()
+
+        if not display_name:
+            continue
+        clean = " ".join(display_name.split()).strip()
+        key = clean.lower()
+        if len(clean) < 2 or key in _PROMPT_GENERIC_NAMES:
+            continue
+        if key not in seen:
+            seen[key] = clean
+    return sorted(seen.values(), key=lambda s: s.lower())
+
+
+def build_whisper_initial_prompt(voiceprints_dir: Path | None = None) -> str:
+    """Builds the shared Whisper initial_prompt enriched with enrolled cast names from `voice/`."""
+    global _whisper_prompt_cache
+    vp_dir = voiceprints_dir or DEFAULT_VOICEPRINTS_DIR
+    if not vp_dir or not vp_dir.exists():
+        return WHISPER_BASE_PROMPT
+
+    sig_items: list[tuple[str, int]] = []
+    try:
+        for p in sorted(vp_dir.iterdir(), key=lambda x: x.name.lower()):
+            if p.name.startswith((".", "_")) or p.name.lower() == "models":
+                continue
+            try:
+                sig_items.append((p.name, p.stat().st_mtime_ns))
+                if p.is_dir():
+                    aj = p / "actor.json"
+                    if aj.is_file():
+                        sig_items.append((f"{p.name}/actor.json", aj.stat().st_mtime_ns))
+                    sd = p / "samples"
+                    if sd.is_dir():
+                        sig_items.append((f"{p.name}/samples", sd.stat().st_mtime_ns))
+            except OSError:
+                continue
+    except OSError:
+        return WHISPER_BASE_PROMPT
+
+    sig = tuple(sig_items)
+    with _whisper_prompt_lock:
+        if _whisper_prompt_cache is not None:
+            c_dir, c_sig, c_prompt = _whisper_prompt_cache
+            if c_dir == vp_dir and c_sig == sig:
+                return c_prompt
+
+    names = collect_enrolled_cast_names(vp_dir)
+    prompt = (
+        f"{WHISPER_BASE_PROMPT} Housemates: {', '.join(names)}."
+        if names
+        else WHISPER_BASE_PROMPT
+    )
+    with _whisper_prompt_lock:
+        _whisper_prompt_cache = (vp_dir, sig, prompt)
+    return prompt
 
 AD_PHRASES = [
     # Schedule promos (shorter unique cores catch "Big Brother is on...", "That is on...", etc.)
@@ -141,7 +253,8 @@ AD_PHRASES = [
 
 
 def _normalize_ad_text(text: str) -> str:
-    cleaned = re.sub(r"[^a-z0-9\s']", " ", text.lower())
+    cleaned = re.sub(r"['’]", "", text.lower())
+    cleaned = re.sub(r"[^a-z0-9\s]", " ", cleaned)
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
@@ -705,9 +818,9 @@ def expand_ad_intervals_over_black_frames(
 
         # Backfill known fixed promo length when Whisper missed the opening lines
         if ad_transcripts:
-            anchors = dict(AD_STRONG_ANCHOR_LEAD_FROM_END)
+            anchors = {_normalize_ad_text(k): v for k, v in AD_STRONG_ANCHOR_LEAD_FROM_END.items()}
             if black_found:
-                anchors.update(AD_TAGLINE_ANCHOR_LEAD_FROM_END)
+                anchors.update({_normalize_ad_text(k): v for k, v in AD_TAGLINE_ANCHOR_LEAD_FROM_END.items()})
             target_start = a_start
             for item in ad_transcripts:
                 c_s = float(item.get("start", 0.0))
@@ -1033,6 +1146,8 @@ class PipelineFlags:
     burn: bool = False
     merge_batch_size: int | None = None  # None = off; int = batch size (default 10)
     flush_merge: bool = False
+    allow_mixed_res: bool = False
+    beam_size: int = DEFAULT_WHISPER_BEAM_SIZE
     backlog_dir: str | None = None
     backlog_wait_process: bool = False
     backlog_cutoff_dt: datetime | None = None
@@ -1107,6 +1222,20 @@ def add_trimmer_args(parser: argparse.ArgumentParser, include_positional_input: 
         dest="flush_merge",
         action="store_true",
         help="Flush any trailing partial (< N) batch to bb/ when processing completes.",
+    )
+    parser.add_argument(
+        "--allow-mixed-res",
+        dest="allow_mixed_res",
+        action="store_true",
+        help="Keep mixed-resolution chunks (e.g. 720p episode + 1080p livestream) in the same --merge batch.",
+    )
+    parser.add_argument(
+        "--beam-size",
+        dest="beam_size",
+        type=int,
+        default=DEFAULT_WHISPER_BEAM_SIZE,
+        metavar="N",
+        help=f"Faster-Whisper beam size for transcription (default: {DEFAULT_WHISPER_BEAM_SIZE}; use 1 for faster greedy decoding).",
     )
     parser.add_argument(
         "--cut-actor",
@@ -1259,8 +1388,13 @@ def apply_pipeline_flags(args: argparse.Namespace, emit_notices: bool = False, f
     pipeline_flags.backlog_dir = raw_input.strip() if raw_input else None
     pipeline_flags.backlog_wait_process = bool(getattr(args, "backlog_wait_process", False))
     pipeline_flags.burn = bool(args.burn)
+    beam_size = int(getattr(args, "beam_size", DEFAULT_WHISPER_BEAM_SIZE))
+    if beam_size < 1:
+        raise ValueError("--beam-size must be at least 1")
     pipeline_flags.merge_batch_size = args.merge
     pipeline_flags.flush_merge = bool(getattr(args, "flush_merge", False))
+    pipeline_flags.allow_mixed_res = bool(getattr(args, "allow_mixed_res", False))
+    pipeline_flags.beam_size = beam_size
     pipeline_flags.no_mute = bool(args.no_mute)
 
     speaker_min_sim = float(getattr(args, "speaker_min_sim", 0.45))
@@ -2687,6 +2821,7 @@ def process_chunk(target_chunk: Path, is_reprocess: bool = False):
         overlap_threshold = float(pipeline_flags.overlap_threshold)
         overlap_min_solo = float(pipeline_flags.overlap_min_solo)
         overlap_max_chunk_ratio = float(pipeline_flags.overlap_max_chunk_ratio)
+        active_beam_size = max(1, int(pipeline_flags.beam_size))
 
     total_dur = _validate_chunk_for_transcription(target_chunk)
     chunk_start_dt = parse_chunk_start_dt(target_chunk)
@@ -2707,11 +2842,13 @@ def process_chunk(target_chunk: Path, is_reprocess: bool = False):
     chunk_silences = audio_metrics["silences"]
 
     try:
-        with transcribe_lock:
+        whisper_prompt = build_whisper_initial_prompt(speaker_identifier.voiceprints_dir)
+        vram_guard = nvenc_lock if active_beam_size > 1 else nullcontext()
+        with transcribe_lock, vram_guard:
             whisper_input = audio_metrics["audio_16k"] if audio_metrics.get("audio_16k") is not None else str(target_chunk)
             segments_iter, _ = model.transcribe(
                 whisper_input,
-                beam_size=1,
+                beam_size=active_beam_size,
                 temperature=[0.0, 0.2, 0.4],
                 language="en",
                 condition_on_previous_text=False,
@@ -2720,13 +2857,8 @@ def process_chunk(target_chunk: Path, is_reprocess: bool = False):
                 word_timestamps=True,
                 hallucination_silence_threshold=2.0,
                 vad_filter=True,
-                vad_parameters=dict(
-                    threshold=0.32,
-                    min_silence_duration_ms=200,
-                    max_speech_duration_s=15,
-                    speech_pad_ms=150,
-                ),
-                initial_prompt="Big Brother, housemates, diary room, living area, eviction, nomination, garden.",
+                vad_parameters=dict(WHISPER_VAD_PARAMETERS),
+                initial_prompt=whisper_prompt,
             )
             segments = list(segments_iter)
 
@@ -3813,6 +3945,7 @@ def burner_worker():
                 merge_chunk_batch(
                     batch_size=pipeline_flags.merge_batch_size,
                     from_burned=pipeline_flags.burn,
+                    allow_mixed_res=pipeline_flags.allow_mixed_res,
                 )
             continue
 
@@ -3840,6 +3973,7 @@ def burner_worker():
                     merge_chunk_batch(
                         batch_size=pipeline_flags.merge_batch_size,
                         from_burned=pipeline_flags.burn,
+                        allow_mixed_res=pipeline_flags.allow_mixed_res,
                     )
             else:
                 with burn_queue_lock:
@@ -4040,7 +4174,9 @@ def backlog_15min_worker():
                     done_set = set(processed_chunks)
                 queued = sum(
                     1 for f in CHUNK_DIR.glob("chunk_*.mp4")
-                    if CHUNK_NAME_REGEX.match(f.name) and f.name not in done_set
+                    if CHUNK_NAME_REGEX.match(f.name)
+                    and not EPISODE_SCENE_CHUNK_RE.search(f.name)
+                    and f.name not in done_set
                 )
                 if queued < 60:
                     break
@@ -4064,7 +4200,9 @@ def backlog_15min_worker():
                     done_set = set(processed_chunks)
                 remaining = [
                     f.name for f in CHUNK_DIR.glob("chunk_*.mp4")
-                    if CHUNK_NAME_REGEX.match(f.name) and f.name not in done_set
+                    if CHUNK_NAME_REGEX.match(f.name)
+                    and not EPISODE_SCENE_CHUNK_RE.search(f.name)
+                    and f.name not in done_set
                 ]
                 if not remaining:
                     break
@@ -4080,7 +4218,10 @@ def process_pending_chunks_once():
     if model is None:
         return
 
-    chunks = sorted([f for f in CHUNK_DIR.glob("chunk_*.mp4") if CHUNK_NAME_REGEX.match(f.name)])
+    chunks = sorted([
+        f for f in CHUNK_DIR.glob("chunk_*.mp4")
+        if CHUNK_NAME_REGEX.match(f.name) and not EPISODE_SCENE_CHUNK_RE.search(f.name)
+    ])
     if not chunks:
         return
 
@@ -4239,7 +4380,11 @@ def _has_unprocessed_chunks() -> bool:
     if busy:
         return True
     for f in CHUNK_DIR.glob("chunk_*.mp4"):
-        if CHUNK_NAME_REGEX.match(f.name) and f.name not in done:
+        if (
+            CHUNK_NAME_REGEX.match(f.name)
+            and not EPISODE_SCENE_CHUNK_RE.search(f.name)
+            and f.name not in done
+        ):
             try:
                 if f.stat().st_size > 0:
                     return True
@@ -4308,6 +4453,7 @@ def run_pipeline(
                     from_burned=pipeline_flags.burn,
                     blocking=True,
                     flush_partial=pipeline_flags.flush_merge,
+                    allow_mixed_res=pipeline_flags.allow_mixed_res,
                 )
 
             with state_lock:

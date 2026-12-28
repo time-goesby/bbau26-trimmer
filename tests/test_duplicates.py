@@ -206,5 +206,39 @@ class TestDuplicates(unittest.TestCase):
             self.assertEqual(clusters, [])
 
 
+    def test_attached_units_k_multiplier_and_non_name_guards(self):
+        self.assertEqual(
+            duplicates.extract_numbers(duplicates.normalize_text("cut down to 5cm high")),
+            {5},
+        )
+        self.assertTrue(
+            duplicates.has_number_conflict(
+                duplicates.normalize_text("cut down to 30cm high"),
+                duplicates.normalize_text("cut down to 5cm high"),
+            )
+        )
+        self.assertFalse(
+            duplicates.has_number_conflict(
+                duplicates.normalize_text("we won 15k today"),
+                duplicates.normalize_text("we won $15,000 today"),
+            )
+        )
+        self.assertTrue(
+            duplicates.has_number_conflict(
+                duplicates.normalize_text("we won 15k today"),
+                duplicates.normalize_text("we won 50k today"),
+            )
+        )
+        self.assertEqual(
+            duplicates.extract_mentioned_cast(
+                duplicates.normalize_text(
+                    "ran into the heat heats for health healths and death in aussie food"
+                ),
+                {"ryan", "heath", "austin"},
+            ),
+            set(),
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

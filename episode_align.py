@@ -208,6 +208,10 @@ GENERIC_SPEAKER_ROLES = {
     "housemates", "housemate", "all", "others", "man", "woman", "unknown",
 }
 
+COMMON_NON_NAME_WORDS = {
+    "heat", "health", "healthy", "aussie", "aussies", "marsh", "charity",
+}
+
 STOP_AFFINITY_WORDS = STOP_SHINGLE_WORDS | {
     "this", "with", "have", "from", "they", "them", "their", "there", "what",
     "when", "where", "which", "would", "could", "should", "about", "going",
@@ -232,6 +236,21 @@ BOILERPLATE_ANCHOR_RE = re.compile(
 )
 
 DEFAULT_REPLACED_ROOT = Path("replaced_by_ep")
+
+DEFAULT_WHISPER_BEAM_SIZE = int(os.getenv("WHISPER_BEAM_SIZE", "5"))
+WHISPER_BASE_PROMPT = (
+    "Big Brother, housemates, diary room, living area, eviction, nomination, garden."
+)
+WHISPER_VAD_PARAMETERS = {
+    "threshold": 0.32,
+    "min_silence_duration_ms": 200,
+    "max_speech_duration_s": 15,
+    "speech_pad_ms": 150,
+}
+MAX_WORD_GAP_SECONDS = 0.70
+PUNCT_WORD_GAP_SECONDS = 0.25
+MAX_SINGLE_WORD_SECONDS = 1.25
+_SENTENCE_END_RE = re.compile(r"""[.?!…]["')\]]*$""")
 
 
 @dataclass
@@ -349,6 +368,8 @@ def extract_numbers(norm_text: str) -> set[int]:
         lambda m: m.group(1).replace(" ", ""),
         norm_text,
     )
+    collapsed = re.sub(r"\b(\d+)k\b", lambda m: str(int(m.group(1)) * 1000), collapsed)
+    collapsed = re.sub(r"\b(\d+)(?=[a-z])", r"\1 ", collapsed)
     toks = collapsed.split()
     nums: set[int] = set()
     i = 0
@@ -416,18 +437,21 @@ def _edit_dist_le2(a: str, b: str) -> bool:
 
 
 def names_equivalent(a: str, b: str) -> bool:
-    """Whisper-tolerant housemate name matching (e.g. Tahlia/Talia, Kyrah/Kyra, Matty/Maddy)."""
+    """Whisper-tolerant housemate name matching (e.g. Tahlia/Talia, Kyrah/Kyra, Pheobe/Phoebe)."""
     a_l, b_l = a.lower(), b.lower()
     if a_l == b_l:
         return True
+    # Require same starting letter and length >= 4 for fuzzy matching (prevents ran->ryan, death->heath)
+    if len(a_l) < 4 or len(b_l) < 4 or a_l[0] != b_l[0]:
+        return False
     ratio = (
         float(rf_fuzz.ratio(a_l, b_l)) / 100.0
         if (HAS_RAPIDFUZZ and rf_fuzz is not None)
         else difflib.SequenceMatcher(None, a_l, b_l).ratio()
     )
-    if ratio >= 0.78:
+    if ratio >= 0.82:
         return True
-    if len(a_l) == len(b_l) and len(a_l) >= 5 and a_l[0] == b_l[0] and _edit_dist_le2(a_l, b_l):
+    if len(a_l) == len(b_l) and len(a_l) >= 6 and _edit_dist_le2(a_l, b_l):
         return True
     return False
 
@@ -456,9 +480,11 @@ def extract_mentioned_cast(norm_text: str, cast_names: set[str]) -> set[str]:
         return set()
     mentioned: set[str] = set()
     for tok in norm_text.split():
-        if len(tok) < 3 or tok in STOP_CONTENT_WORDS:
+        if len(tok) < 3 or tok in STOP_CONTENT_WORDS or tok in COMMON_NON_NAME_WORDS:
             continue
         base = tok[:-1] if (tok.endswith("s") and len(tok) >= 4 and tok not in cast_names) else tok
+        if base in STOP_CONTENT_WORDS or base in COMMON_NON_NAME_WORDS:
+            continue
         for cand in (tok, base):
             if cand in cast_names:
                 mentioned.add(cand)
@@ -816,15 +842,179 @@ def extract_wav_16k(video_path: Path, out_wav: Path) -> float:
         return float(wf.getnframes()) / float(wf.getframerate())
 
 
+def collect_enrolled_cast_names(voiceprints_dir: Path | None) -> list[str]:
+    """Reads enrolled housemate display names from `voice/` for Whisper initial_prompt biasing."""
+    if voiceprints_dir is None or not voiceprints_dir.exists():
+        return []
+    seen: dict[str, str] = {}
+    for entry in sorted(voiceprints_dir.iterdir(), key=lambda p: p.name.lower()):
+        name_low = entry.name.lower()
+        if name_low.startswith((".", "_")) or name_low == "models":
+            continue
+        display_name: str | None = None
+        if entry.is_dir():
+            actor_json = entry / "actor.json"
+            if actor_json.is_file():
+                try:
+                    meta = json.loads(actor_json.read_text(encoding="utf-8"))
+                    for key in ("name", "display_name", "actor", "speaker"):
+                        val = str(meta.get(key) or "").strip()
+                        if val:
+                            display_name = val
+                            break
+                except Exception:
+                    pass
+            if display_name is None:
+                samples_dir = entry / "samples"
+                has_profile = (
+                    (entry / "voiceprint.npy").is_file()
+                    or any(entry.glob("*.npy"))
+                    or any(entry.glob("sample_*.json"))
+                    or (samples_dir.is_dir() and any(samples_dir.glob("*.json")))
+                )
+                if has_profile:
+                    display_name = entry.name.replace("_", " ").replace("-", " ").strip().title()
+        elif entry.is_file() and entry.suffix.lower() == ".npy":
+            display_name = entry.stem.replace("_", " ").replace("-", " ").strip().title()
+
+        if not display_name:
+            continue
+        clean = " ".join(display_name.split()).strip()
+        key = clean.lower()
+        if len(clean) < 2 or key in GENERIC_SPEAKER_ROLES:
+            continue
+        if key not in seen:
+            seen[key] = clean
+    return sorted(seen.values(), key=lambda s: s.lower())
+
+
+def build_whisper_initial_prompt(speakers_dir: Path | None = None) -> str:
+    """Builds the shared Whisper initial_prompt enriched with enrolled cast names from `voice/`."""
+    names = collect_enrolled_cast_names(speakers_dir)
+    if names:
+        return f"{WHISPER_BASE_PROMPT} Housemates: {', '.join(names)}."
+    return WHISPER_BASE_PROMPT
+
+
+def _tighten_span_with_rms(
+    audio_16k: np.ndarray | None,
+    start_s: float,
+    end_s: float,
+    max_dur: float,
+    sr: int = 16000,
+) -> tuple[float, float]:
+    """Locates the active energy core inside a stretched Whisper boundary/solo word (mirrors trimmer.py)."""
+    if audio_16k is None or (end_s - start_s) <= max_dur:
+        return start_s, end_s
+    i0 = max(0, int(round(start_s * sr)))
+    i1 = min(len(audio_16k), int(round(end_s * sr)))
+    seg = audio_16k[i0:i1]
+    win = int(0.02 * sr)
+    if len(seg) < win * 2:
+        return max(start_s, end_s - max_dur), end_s
+    n_frames = len(seg) // win
+    frames = seg[: n_frames * win].reshape(n_frames, win)
+    rms = np.sqrt(np.mean(frames * frames, axis=1))
+    p90 = float(np.percentile(rms, 90))
+    if p90 < 1e-4:
+        return max(start_s, end_s - max_dur), end_s
+    active = np.where(rms >= p90 * 0.15)[0]
+    if len(active) == 0:
+        return max(start_s, end_s - max_dur), end_s
+    a_start = start_s + int(active[0]) * 0.02
+    a_end = start_s + (int(active[-1]) + 1) * 0.02
+    if (a_end - a_start) > max_dur:
+        a_start = max(a_start, a_end - max_dur)
+    return max(start_s, a_start), min(end_s, max(a_end, a_start + 0.20))
+
+
+def _extract_tight_cues(segments, audio_16k: np.ndarray | None = None) -> list[tuple[float, float, str]]:
+    """
+    Rebuilds tight cues from `segment.words`, splitting conversational turns on >0.70s pauses
+    or >=0.25s post-punctuation pauses and tightening stretched solo/boundary words via RMS
+    (identical to trimmer._extract_tight_cues so episode and livestream cue boundaries align).
+    """
+    cues: list[tuple[float, float, str]] = []
+    for segment in segments:
+        words = getattr(segment, "words", None)
+        if not words:
+            text = " ".join((getattr(segment, "text", "") or "").split()).strip()
+            if text:
+                cues.append((float(segment.start), float(segment.end), text))
+            continue
+
+        groups: list[list] = []
+        for w in words:
+            if not getattr(w, "word", None) or not w.word.strip():
+                continue
+            if not groups:
+                groups.append([w])
+                continue
+            prev_w = groups[-1][-1]
+            gap = float(w.start) - float(prev_w.end)
+            after_punct = bool(_SENTENCE_END_RE.search(prev_w.word.strip()))
+            if gap > MAX_WORD_GAP_SECONDS or (after_punct and gap >= PUNCT_WORD_GAP_SECONDS):
+                groups.append([w])
+            else:
+                groups[-1].append(w)
+
+        for grp in groups:
+            text = " ".join("".join(w.word for w in grp).split()).strip()
+            if not text:
+                continue
+
+            first_w, last_w = grp[0], grp[-1]
+            g_start = float(first_w.start)
+            g_end = float(last_w.end)
+
+            if len(grp) == 1:
+                if (g_end - g_start) > MAX_SINGLE_WORD_SECONDS:
+                    g_start, g_end = _tighten_span_with_rms(
+                        audio_16k, g_start, g_end, MAX_SINGLE_WORD_SECONDS
+                    )
+            else:
+                if (float(first_w.end) - g_start) > MAX_SINGLE_WORD_SECONDS:
+                    g_start, _ = _tighten_span_with_rms(
+                        audio_16k, g_start, float(first_w.end), MAX_SINGLE_WORD_SECONDS
+                    )
+                if (g_end - float(last_w.start)) > MAX_SINGLE_WORD_SECONDS:
+                    _, g_end = _tighten_span_with_rms(
+                        audio_16k, float(last_w.start), g_end, MAX_SINGLE_WORD_SECONDS
+                    )
+
+            if g_end <= g_start:
+                g_end = g_start + 0.25
+
+            cues.append((max(0.0, g_start), g_end, text))
+
+    return cues
+
+
+def _load_wav_16k_float32(wav_path: Path) -> np.ndarray | None:
+    try:
+        with wave.open(str(wav_path), "rb") as wf:
+            if wf.getnchannels() != 1 or wf.getsampwidth() != 2 or wf.getframerate() != 16000:
+                return None
+            raw = wf.readframes(wf.getnframes())
+        if not raw:
+            return None
+        return np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+    except Exception:
+        return None
+
+
 def run_faster_whisper(
     wav_path: Path,
     model_size: str = "large-v3-turbo",
     device: str = "cuda",
     compute_type: str = "int8",
+    beam_size: int = DEFAULT_WHISPER_BEAM_SIZE,
+    initial_prompt: str | None = None,
+    speakers_dir: Path | None = None,
 ) -> list[EpisodeCue]:
     """
-    Runs Faster-Whisper on CUDA (int8) with word timestamps and Silero VAD,
-    mirroring stream_parser.py settings for GTX 1060 3GB stability.
+    Runs Faster-Whisper on CUDA (int8) with word timestamps, tight Silero VAD,
+    cast-aware initial_prompt, and tight cue splitting mirroring trimmer.py.
     """
     from faster_whisper import WhisperModel
 
@@ -838,38 +1028,33 @@ def run_faster_whisper(
     if resolved_dev == "cpu" and compute_type == "float16":
         compute_type = "int8"
 
-    print(f"[Whisper] Loading {model_size} ({compute_type}) on {resolved_dev}...")
+    resolved_beam = max(1, int(beam_size))
+    prompt = initial_prompt if initial_prompt is not None else build_whisper_initial_prompt(speakers_dir)
+    audio_16k = _load_wav_16k_float32(wav_path)
+    whisper_input: Any = audio_16k if audio_16k is not None else str(wav_path)
+
+    print(f"[Whisper] Loading {model_size} ({compute_type}, beam={resolved_beam}) on {resolved_dev}...")
     model = None
     cues: list[EpisodeCue] = []
     try:
         model = WhisperModel(model_size, device=resolved_dev, compute_type=compute_type)
-        segments, _info = model.transcribe(
-            str(wav_path),
+        segments_iter, _info = model.transcribe(
+            whisper_input,
             language="en",
-            beam_size=5,
+            beam_size=resolved_beam,
             temperature=[0.0, 0.2, 0.4],
             compression_ratio_threshold=2.4,
+            no_speech_threshold=0.6,
             hallucination_silence_threshold=2.0,
             condition_on_previous_text=False,
             word_timestamps=True,
             vad_filter=True,
-            vad_parameters={
-                "min_silence_duration_ms": 300,
-                "speech_pad_ms": 400,
-            },
+            vad_parameters=dict(WHISPER_VAD_PARAMETERS),
+            initial_prompt=prompt,
         )
-        for seg in segments:
-            txt = " ".join((seg.text or "").split()).strip()
-            if not txt:
-                continue
-            s_t = float(seg.start)
-            e_t = float(seg.end)
-            if getattr(seg, "words", None):
-                words = [w for w in seg.words if (w.word or "").strip()]
-                if words:
-                    s_t = float(words[0].start)
-                    e_t = float(words[-1].end)
-            if e_t <= s_t:
+        segments = list(segments_iter)
+        for s_t, e_t, txt in _extract_tight_cues(segments, audio_16k=audio_16k):
+            if len(txt) < 2 or e_t <= s_t:
                 continue
             cues.append(
                 EpisodeCue(
@@ -879,14 +1064,13 @@ def run_faster_whisper(
                     text=txt,
                 )
             )
-        print(f"[Whisper] Transcribed {len(cues)} cue(s).")
+        print(f"[Whisper] Transcribed {len(cues)} tight cue(s).")
     finally:
         model = None
         release_vram()
         print("[Whisper] Released model & cleared VRAM.")
 
     return cues
-
 
 def tag_cues_with_wespeaker(
     wav_path: Path,
@@ -1195,6 +1379,7 @@ def build_or_load_sidecar(
     whisper_model: str = "large-v3-turbo",
     whisper_device: str = "auto",
     whisper_compute: str = "int8",
+    whisper_beam_size: int = DEFAULT_WHISPER_BEAM_SIZE,
     srt_only: bool = False,
     skip_speaker: bool = False,
     skip_blackdetect: bool = False,
@@ -1227,6 +1412,8 @@ def build_or_load_sidecar(
                 model_size=whisper_model,
                 device=whisper_device,
                 compute_type=whisper_compute,
+                beam_size=whisper_beam_size,
+                speakers_dir=speakers_dir,
             )
             if not skip_speaker:
                 tag_cues_with_wespeaker(wav_path, whisper_cues, speakers_dir=speakers_dir)
@@ -2985,6 +3172,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--whisper-model", default="large-v3-turbo", help="Faster-Whisper model size (default: large-v3-turbo).")
     ap.add_argument("--whisper-device", choices=("auto", "cuda", "cpu"), default="auto")
     ap.add_argument("--whisper-compute", default="int8", help="CTranslate2 compute type (default: int8).")
+    ap.add_argument("--beam-size", type=int, default=DEFAULT_WHISPER_BEAM_SIZE, help=f"Faster-Whisper beam size (default: {DEFAULT_WHISPER_BEAM_SIZE}).")
     ap.add_argument("--skip-speaker", action="store_true", help="Skip WeSpeaker CPU speaker tagging.")
     ap.add_argument("--skip-blackdetect", action="store_true", help="Skip FFmpeg blackdetect break scan.")
     ap.add_argument("--force-sidecar", action="store_true", help="Rebuild cached sidecar JSON from scratch.")
@@ -3059,6 +3247,7 @@ def main(argv: list[str] | None = None) -> int:
         whisper_model=args.whisper_model,
         whisper_device=args.whisper_device,
         whisper_compute=args.whisper_compute,
+        whisper_beam_size=max(1, int(args.beam_size)),
         srt_only=args.srt_only,
         skip_speaker=args.skip_speaker,
         skip_blackdetect=args.skip_blackdetect,
