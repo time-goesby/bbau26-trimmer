@@ -2786,6 +2786,82 @@ def _extract_tight_cues(segments, audio_16k=None, include_words: bool = False):
     return cues
 
 
+def _transcribe_segments_safe(
+    whisper_input,
+    beam_size: int,
+    whisper_prompt: str,
+    chunk_name: str,
+) -> list:
+    """
+    Runs Faster-Whisper with targeted fallbacks for faster-whisper's numpy
+    word-alignment/VAD IndexError edge case on rare chunks.
+    """
+    attempts = [
+        (
+            "default",
+            dict(
+                beam_size=beam_size,
+                vad_filter=True,
+                vad_parameters=dict(WHISPER_VAD_PARAMETERS),
+                word_timestamps=True,
+                hallucination_silence_threshold=2.0,
+            ),
+        ),
+        (
+            "beam=1",
+            dict(
+                beam_size=1,
+                vad_filter=True,
+                vad_parameters=dict(WHISPER_VAD_PARAMETERS),
+                word_timestamps=True,
+                hallucination_silence_threshold=2.0,
+            ),
+        ),
+        (
+            "vad_filter=False",
+            dict(
+                beam_size=1,
+                vad_filter=False,
+                word_timestamps=True,
+                hallucination_silence_threshold=2.0,
+            ),
+        ),
+        (
+            "word_timestamps=False",
+            dict(
+                beam_size=1,
+                vad_filter=True,
+                vad_parameters=dict(WHISPER_VAD_PARAMETERS),
+                word_timestamps=False,
+                hallucination_silence_threshold=None,
+            ),
+        ),
+    ]
+    if beam_size == 1:
+        attempts = [a for a in attempts if a[0] != "beam=1"]
+
+    last_err: Exception | None = None
+    for label, opts in attempts:
+        try:
+            segments_iter, _ = model.transcribe(
+                whisper_input,
+                temperature=[0.0, 0.2, 0.4],
+                language="en",
+                condition_on_previous_text=False,
+                compression_ratio_threshold=2.4,
+                no_speech_threshold=0.6,
+                initial_prompt=whisper_prompt,
+                **opts,
+            )
+            return list(segments_iter)
+        except IndexError as e:
+            last_err = e
+            print(
+                f"[Whisper Fallback] {chunk_name} hit IndexError on {label} ({e}); trying next fallback..."
+            )
+    raise last_err  # type: ignore[misc]
+
+
 def process_chunk(target_chunk: Path, is_reprocess: bool = False):
     """
     Transcribes a single closed MP4 chunk with word-aligned tight cues, probes zero-drift
@@ -2845,22 +2921,17 @@ def process_chunk(target_chunk: Path, is_reprocess: bool = False):
         whisper_prompt = build_whisper_initial_prompt(speaker_identifier.voiceprints_dir)
         vram_guard = nvenc_lock if active_beam_size > 1 else nullcontext()
         with transcribe_lock, vram_guard:
-            whisper_input = audio_metrics["audio_16k"] if audio_metrics.get("audio_16k") is not None else str(target_chunk)
-            segments_iter, _ = model.transcribe(
+            whisper_input = (
+                audio_metrics["audio_16k"]
+                if audio_metrics.get("audio_16k") is not None
+                else str(target_chunk)
+            )
+            segments = _transcribe_segments_safe(
                 whisper_input,
                 beam_size=active_beam_size,
-                temperature=[0.0, 0.2, 0.4],
-                language="en",
-                condition_on_previous_text=False,
-                compression_ratio_threshold=2.4,
-                no_speech_threshold=0.6,
-                word_timestamps=True,
-                hallucination_silence_threshold=2.0,
-                vad_filter=True,
-                vad_parameters=dict(WHISPER_VAD_PARAMETERS),
-                initial_prompt=whisper_prompt,
+                whisper_prompt=whisper_prompt,
+                chunk_name=target_chunk.name,
             )
-            segments = list(segments_iter)
 
         chunk_transcripts = []
         srt_lines = []

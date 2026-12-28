@@ -1003,6 +1003,138 @@ def _load_wav_16k_float32(wav_path: Path) -> np.ndarray | None:
         return None
 
 
+def _transcribe_episode_safe(
+    model: Any,
+    wav_path: Path,
+    audio_16k: np.ndarray | None,
+    beam_size: int,
+    prompt: str,
+) -> list[tuple[float, float, str]]:
+    """
+    Runs Faster-Whisper across a full episode with automatic fallback on faster-whisper's
+    numpy word-alignment/VAD IndexError. When 16 kHz PCM is loaded, keeps cues already
+    decoded before the error and resumes from the last completed timestamp.
+    """
+    attempts: list[tuple[str, dict[str, Any]]] = [
+        (
+            f"default(beam={beam_size})",
+            dict(
+                beam_size=beam_size,
+                vad_filter=True,
+                vad_parameters=dict(WHISPER_VAD_PARAMETERS),
+                word_timestamps=True,
+                hallucination_silence_threshold=2.0,
+            ),
+        ),
+    ]
+    if beam_size > 1:
+        attempts.append(
+            (
+                "beam=1",
+                dict(
+                    beam_size=1,
+                    vad_filter=True,
+                    vad_parameters=dict(WHISPER_VAD_PARAMETERS),
+                    word_timestamps=True,
+                    hallucination_silence_threshold=2.0,
+                ),
+            )
+        )
+    attempts.extend(
+        [
+            (
+                "vad_filter=False",
+                dict(
+                    beam_size=1,
+                    vad_filter=False,
+                    word_timestamps=True,
+                    hallucination_silence_threshold=2.0,
+                ),
+            ),
+            (
+                "word_timestamps=False",
+                dict(
+                    beam_size=1,
+                    vad_filter=True,
+                    vad_parameters=dict(WHISPER_VAD_PARAMETERS),
+                    word_timestamps=False,
+                    hallucination_silence_threshold=None,
+                ),
+            ),
+            (
+                "vad_filter=False,word_timestamps=False",
+                dict(
+                    beam_size=1,
+                    vad_filter=False,
+                    word_timestamps=False,
+                    hallucination_silence_threshold=None,
+                ),
+            ),
+        ]
+    )
+
+    sr = 16000
+    total_sec = (len(audio_16k) / float(sr)) if audio_16k is not None else 0.0
+    offset_sec = 0.0
+    collected: list[tuple[float, float, str]] = []
+    last_err: Exception | None = None
+
+    for label, opts in attempts:
+        if audio_16k is not None:
+            i0 = int(round(offset_sec * sr))
+            if i0 >= len(audio_16k) or (total_sec - offset_sec) < 0.25:
+                return collected
+            slice_audio = audio_16k[i0:]
+            whisper_input: Any = slice_audio
+        else:
+            slice_audio = None
+            whisper_input = str(wav_path)
+
+        raw_segs: list[Any] = []
+        try:
+            segments_iter, _info = model.transcribe(
+                whisper_input,
+                language="en",
+                temperature=[0.0, 0.2, 0.4],
+                compression_ratio_threshold=2.4,
+                no_speech_threshold=0.6,
+                condition_on_previous_text=False,
+                initial_prompt=prompt,
+                **opts,
+            )
+            for seg in segments_iter:
+                raw_segs.append(seg)
+
+            for s_t, e_t, txt in _extract_tight_cues(raw_segs, audio_16k=slice_audio):
+                if len(txt) < 2 or e_t <= s_t:
+                    continue
+                collected.append((offset_sec + s_t, offset_sec + e_t, txt))
+            return collected
+        except IndexError as e:
+            last_err = e
+            if audio_16k is not None and raw_segs:
+                for s_t, e_t, txt in _extract_tight_cues(raw_segs, audio_16k=slice_audio):
+                    if len(txt) < 2 or e_t <= s_t:
+                        continue
+                    collected.append((offset_sec + s_t, offset_sec + e_t, txt))
+                last_rel_end = max(float(getattr(seg, "end", 0.0)) for seg in raw_segs)
+                if last_rel_end > 0.0:
+                    offset_sec = min(total_sec, offset_sec + last_rel_end)
+            elif audio_16k is None:
+                collected.clear()
+            print(
+                f"[Whisper Fallback] {wav_path.name} hit IndexError on {label} "
+                f"at {fmt_hms(offset_sec)} ({e}); resuming with next fallback..."
+            )
+
+    if collected:
+        print(
+            f"[Whisper Warning] Returning {len(collected)} cue(s) decoded before final error: {last_err}"
+        )
+        return collected
+    raise last_err  # type: ignore[misc]
+
+
 def run_faster_whisper(
     wav_path: Path,
     model_size: str = "large-v3-turbo",
@@ -1014,7 +1146,7 @@ def run_faster_whisper(
 ) -> list[EpisodeCue]:
     """
     Runs Faster-Whisper on CUDA (int8) with word timestamps, tight Silero VAD,
-    cast-aware initial_prompt, and tight cue splitting mirroring trimmer.py.
+    cast-aware initial_prompt, tight cue splitting, and IndexError fallback mirroring trimmer.py.
     """
     from faster_whisper import WhisperModel
 
@@ -1031,31 +1163,20 @@ def run_faster_whisper(
     resolved_beam = max(1, int(beam_size))
     prompt = initial_prompt if initial_prompt is not None else build_whisper_initial_prompt(speakers_dir)
     audio_16k = _load_wav_16k_float32(wav_path)
-    whisper_input: Any = audio_16k if audio_16k is not None else str(wav_path)
 
     print(f"[Whisper] Loading {model_size} ({compute_type}, beam={resolved_beam}) on {resolved_dev}...")
     model = None
     cues: list[EpisodeCue] = []
     try:
         model = WhisperModel(model_size, device=resolved_dev, compute_type=compute_type)
-        segments_iter, _info = model.transcribe(
-            whisper_input,
-            language="en",
+        decoded = _transcribe_episode_safe(
+            model=model,
+            wav_path=wav_path,
+            audio_16k=audio_16k,
             beam_size=resolved_beam,
-            temperature=[0.0, 0.2, 0.4],
-            compression_ratio_threshold=2.4,
-            no_speech_threshold=0.6,
-            hallucination_silence_threshold=2.0,
-            condition_on_previous_text=False,
-            word_timestamps=True,
-            vad_filter=True,
-            vad_parameters=dict(WHISPER_VAD_PARAMETERS),
-            initial_prompt=prompt,
+            prompt=prompt,
         )
-        segments = list(segments_iter)
-        for s_t, e_t, txt in _extract_tight_cues(segments, audio_16k=audio_16k):
-            if len(txt) < 2 or e_t <= s_t:
-                continue
+        for s_t, e_t, txt in decoded:
             cues.append(
                 EpisodeCue(
                     idx=len(cues),
