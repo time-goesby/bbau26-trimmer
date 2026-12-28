@@ -209,7 +209,7 @@ GENERIC_SPEAKER_ROLES = {
 }
 
 COMMON_NON_NAME_WORDS = {
-    "heat", "health", "healthy", "aussie", "aussies", "marsh", "charity",
+    "heat", "health", "healthy", "aussie", "aussies", "marsh",
 }
 
 STOP_AFFINITY_WORDS = STOP_SHINGLE_WORDS | {
@@ -225,6 +225,14 @@ STOP_AFFINITY_WORDS = STOP_SHINGLE_WORDS | {
 
 BOILERPLATE_PREFIX_RE = re.compile(
     r"^(?:this is big brother|housemates)\b[\s,.:;-]*",
+    re.IGNORECASE,
+)
+
+WEAK_HINT_BOILERPLATE_RE = re.compile(
+    r"\b(?:three two one|3 2 1|on the sound of the klaxon|"
+    r"your time starts now|the game will begin in|you may begin|"
+    r"please come to the diary room|good morning housemates|"
+    r"goodnight housemates|this is big brother)\b",
     re.IGNORECASE,
 )
 
@@ -756,7 +764,7 @@ def parse_redbee_srt(srt_path: Path) -> list[EpisodeCue]:
 
     # 2. Detect end-of-episode outro / caption credit
     for i in range(len(cues) - 1, max(-1, len(cues) - 25), -1):
-        if OUTRO_RE.search(cues[i].text):
+        if OUTRO_RE.search(cues[i].text) or any(OUTRO_RE.search(tag) for tag in cues[i].sdh_tags):
             for j in range(i, len(cues)):
                 cues[j].is_outro = True
             break
@@ -1104,29 +1112,37 @@ def _transcribe_episode_safe(
             )
             for seg in segments_iter:
                 raw_segs.append(seg)
-
-            for s_t, e_t, txt in _extract_tight_cues(raw_segs, audio_16k=slice_audio):
-                if len(txt) < 2 or e_t <= s_t:
-                    continue
-                collected.append((offset_sec + s_t, offset_sec + e_t, txt))
-            return collected
         except IndexError as e:
             last_err = e
             if audio_16k is not None and raw_segs:
-                for s_t, e_t, txt in _extract_tight_cues(raw_segs, audio_16k=slice_audio):
-                    if len(txt) < 2 or e_t <= s_t:
-                        continue
-                    collected.append((offset_sec + s_t, offset_sec + e_t, txt))
-                last_rel_end = max(float(getattr(seg, "end", 0.0)) for seg in raw_segs)
-                if last_rel_end > 0.0:
-                    offset_sec = min(total_sec, offset_sec + last_rel_end)
+                try:
+                    partial = [
+                        (offset_sec + s_t, offset_sec + e_t, txt)
+                        for s_t, e_t, txt in _extract_tight_cues(raw_segs, audio_16k=slice_audio)
+                        if len(txt) >= 2 and e_t > s_t
+                    ]
+                    last_rel_end = max(float(getattr(seg, "end", 0.0)) for seg in raw_segs)
+                except Exception as extract_err:
+                    print(
+                        f"[Whisper Fallback] Partial cue rescue skipped on {label} ({extract_err}); "
+                        f"retrying from {fmt_hms(offset_sec)}..."
+                    )
+                else:
+                    collected.extend(partial)
+                    if last_rel_end > 0.0:
+                        offset_sec = min(total_sec, offset_sec + last_rel_end)
             elif audio_16k is None:
                 collected.clear()
             print(
                 f"[Whisper Fallback] {wav_path.name} hit IndexError on {label} "
                 f"at {fmt_hms(offset_sec)} ({e}); resuming with next fallback..."
             )
-
+        else:
+            for s_t, e_t, txt in _extract_tight_cues(raw_segs, audio_16k=slice_audio):
+                if len(txt) < 2 or e_t <= s_t:
+                    continue
+                collected.append((offset_sec + s_t, offset_sec + e_t, txt))
+            return collected
     if collected:
         print(
             f"[Whisper Warning] Returning {len(collected)} cue(s) decoded before final error: {last_err}"
@@ -1385,7 +1401,16 @@ def partition_episode_scenes(
             split = True
         elif b_cur == "CONTENT":
             eff_gap = _effective_silence_gap(prev.end, cur.start, sdh_spans)
+            recent_speakers = {c.speaker for c in groups[-1][-5:] if c.speaker}
+            new_speaker_cut = (
+                not black_breaks
+                and eff_gap >= 4.5
+                and bool(cur.speaker)
+                and cur.speaker not in recent_speakers
+            )
             if eff_gap >= gap_split_sec:
+                split = True
+            elif new_speaker_cut:
                 split = True
             elif gap >= 2.0 and _has_black_between(prev.end - 0.5, cur.start + 0.5):
                 split = True
@@ -1994,8 +2019,32 @@ def match_scene_to_livestream(
 
         uniq_live = len(cluster)
         if uniq_live < min_match_cues:
-            continue
-
+            if not (uniq_live == 2 and min_match_cues == 3):
+                continue
+            by_ep_pair = sorted(cluster, key=lambda h: h[0])
+            pair_live_dt = (
+                live_cues[by_ep_pair[1][1]].wall_dt - live_cues[by_ep_pair[0][1]].wall_dt
+            ).total_seconds()
+            pair_ep_dt = by_ep_pair[1][0] - by_ep_pair[0][0]
+            pair_content: set[str] = set()
+            pair_has_entity = False
+            for h in by_ep_pair:
+                t_norm = strip_boilerplate_prefix(
+                    normalize_text(" ".join(ep_cues_by_idx[ci]["text"] for ci in h[3]))
+                )
+                pair_content.update(w for w in tokenize(t_norm) if w not in STOP_CONTENT_WORDS)
+                if extract_numbers(t_norm) or (
+                    resolved_cast and extract_mentioned_cast(t_norm, resolved_cast)
+                ):
+                    pair_has_entity = True
+            if not (
+                min(h[2] for h in by_ep_pair) >= 92.0
+                and -5.0 <= pair_live_dt <= 45.0
+                and 0.0 <= pair_ep_dt <= 45.0
+                and (len(pair_content) >= 6 if pair_has_entity else len(pair_content) >= 8)
+            ):
+                continue
+                
         by_ep = sorted(cluster, key=lambda h: h[0])
         mono_pairs = sum(
             1 for a, b in zip(by_ep, by_ep[1:])
@@ -2069,6 +2118,33 @@ def match_scene_to_livestream(
             best_cluster.pop()
         else:
             break
+    
+    # Trim weak 1-2 hit outer islands (max score < 84) separated by > 240s from a stronger core
+    while len(best_cluster) > min_match_cues:
+        trimmed_island = False
+        for k in (1, 2):
+            if len(best_cluster) - k < min_match_cues:
+                continue
+            head_island = best_cluster[:k]
+            head_gap = (
+                live_cues[best_cluster[k][1]].wall_dt
+                - live_cues[head_island[-1][1]].end_dt
+            ).total_seconds()
+            if head_gap > 240.0 and max(h[2] for h in head_island) < 84.0:
+                best_cluster = best_cluster[k:]
+                trimmed_island = True
+                break
+            tail_island = best_cluster[-k:]
+            tail_gap = (
+                live_cues[tail_island[0][1]].wall_dt
+                - live_cues[best_cluster[-k - 1][1]].end_dt
+            ).total_seconds()
+            if tail_gap > 240.0 and max(h[2] for h in tail_island) < 84.0:
+                best_cluster = best_cluster[:-k]
+                trimmed_island = True
+                break
+        if not trimmed_island:
+            break
 
     # PA-template-only cluster guard: if ALL matched hits are Big Brother PA lines,
     # reject when a number or cast-name conflict sits right next to the cluster (±20s)
@@ -2110,6 +2186,16 @@ def match_scene_to_livestream(
         default=0.0,
     )
 
+    max_hit_score = max(h[2] for h in best_cluster)
+    matched_live_sec = sum(
+        max(0.0, (live_cues[h[1]].end_dt - live_cues[h[1]].wall_dt).total_seconds())
+        for h in best_cluster
+    )
+    if max_hit_score < 84.0 and max_internal_gap > 180.0:
+        return None
+    if matched_live_sec < 3.0 and (live_end_dt - live_start_dt).total_seconds() > 120.0:
+        return None
+
     # Calculate livestream speech duration inside [live_start_dt, live_end_dt] for --keep-extended
     live_speech_sec = sum(
         max(0.0, (lc.end_dt - lc.wall_dt).total_seconds())
@@ -2128,6 +2214,8 @@ def match_scene_to_livestream(
             "end_sec": live_cues[h[1]].chunk_end,
             "wall_iso": live_cues[h[1]].wall_dt.isoformat(timespec="milliseconds"),
             "end_iso": live_cues[h[1]].end_dt.isoformat(timespec="milliseconds"),
+            "ep_start_sec": round(float(ep_cues_by_idx[h[3][0]]["start"]), 3),
+            "ep_end_sec": round(float(ep_cues_by_idx[h[3][-1]]["end"]), 3),
             "score": round(h[2], 1),
         }
         for h in best_cluster
@@ -2279,17 +2367,17 @@ def _find_weak_live_hint(
     """
     if not live_cues or t_after <= t_before:
         return None
-    hits: list[tuple[float, datetime]] = []
+    hits: list[tuple[float, int, datetime]] = []
     for idx in cue_indices:
         ec = ep_cues_by_idx.get(idx)
         if not ec or ec.get("is_sdh_only") or ec.get("is_narrator") or ec.get("is_recap") or ec.get("is_ad_replay"):
             continue
         norm = strip_boilerplate_prefix(normalize_text(ec.get("text") or ""))
         toks = tokenize(norm)
-        if len(toks) < 4 or BOILERPLATE_ANCHOR_RE.fullmatch(norm):
+        if len(toks) < 4 or BOILERPLATE_ANCHOR_RE.fullmatch(norm) or WEAK_HINT_BOILERPLATE_RE.search(norm):
             continue
-        non_stop = {w for w in toks if w not in STOP_SHINGLE_WORDS and len(w) >= 3}
-        if len(non_stop) < 2:
+        content_words = {w for w in toks if w not in STOP_CONTENT_WORDS and len(w) >= 3}
+        if len(content_words) < 2:
             continue
 
         cand_counts: Counter[int] = Counter()
@@ -2321,11 +2409,14 @@ def _find_weak_live_hint(
                 best_sc = sc
                 best_dt = lc.wall_dt
         if best_dt is not None and best_sc >= min_score:
-            hits.append((min(100.0, best_sc), best_dt))
+            hits.append((min(100.0, best_sc), len(content_words), best_dt))
 
     if not hits:
         return None
-    return max(hits, key=lambda x: x[0])[1]
+    if len(hits) == 1:
+        sc, n_cw, dt = hits[0]
+        return dt if (sc >= max(min_score, 90.0) and n_cw >= 3) else None
+    return max(hits, key=lambda x: (x[0], x[1]))[2]
 
 def align_episode_to_livestream(
     sidecar: dict[str, Any],
@@ -2530,8 +2621,13 @@ def align_episode_to_livestream(
                     if g.source == "mute_dir" and g.duration_sec >= 300.0:
                         dist_sec *= 0.35
                     source_pen = 0.0 if g.source == "mute_dir" else 300.0
+                    short_gap_pen = (
+                        900.0
+                        if (hint_dt is None and g.duration_sec < 180.0)
+                        else 0.0
+                    )
                     fit_pen = 0.0 if rem_sec >= scene_dur else 600.0
-                    cost = dist_sec + source_pen + fit_pen
+                    cost = dist_sec + source_pen + short_gap_pen + fit_pen
                     if best_choice is None or (cost, cand_dt) < (best_choice[0], best_choice[1]):
                         best_choice = (cost, cand_dt, g)
 
@@ -2767,6 +2863,7 @@ def _write_trimmer_sidecar_json(
     srt_path: Path,
     chunk_start_dt: datetime,
     is_episode: bool = False,
+    episode_status: str | None = None,
 ) -> Path:
     cues = parse_srt_file(srt_path) if srt_path.exists() else []
     transcripts = [
@@ -2780,18 +2877,17 @@ def _write_trimmer_sidecar_json(
         }
         for s, e, txt in cues
     ]
+    payload: dict[str, Any] = {
+        "chunk": mp4_path.name,
+        "is_episode": is_episode,
+        "stats": {},
+        "transcripts": transcripts,
+    }
+    if episode_status:
+        payload["episode_status"] = episode_status
     json_path = mp4_path.with_suffix(".json")
     json_path.write_text(
-        json.dumps(
-            {
-                "chunk": mp4_path.name,
-                "is_episode": is_episode,
-                "stats": {},
-                "transcripts": transcripts,
-            },
-            indent=2,
-            ensure_ascii=False,
-        ),
+        json.dumps(payload, indent=2, ensure_ascii=False),
         encoding="utf-8",
     )
     return json_path
@@ -2810,6 +2906,113 @@ def _merge_intervals(spans: list[tuple[float, float]], gap_tol: float = 0.5) -> 
     return [(a, b) for a, b in merged]
 
 
+def _plan_cue_mode_scene(
+    sc: dict[str, Any],
+    ep_id: str,
+    cue_gap_sec: float = 60.0,
+    cue_pad_sec: float = 3.0,
+) -> tuple[list[tuple[datetime, datetime]], list[tuple[float, float, datetime, str]]] | None:
+    """
+    Splits a MATCHED_LIVE scene into dense live sub-clusters separated by gaps > `cue_gap_sec`,
+    replacing only those live sub-clusters and partitioning [ep_start_sec, ep_end_sec] cleanly
+    at the matching episode cue midpoints so long un-aired livestream gaps remain untouched.
+    Returns `(live_replace_spans, [(ep_s, ep_e, insert_dt, chunk_name), ...])`, or None to
+    fall back to whole-scene replacement.
+    """
+    match = sc.get("match") or {}
+    raw_spans = match.get("matched_cue_spans") or []
+    if not raw_spans or any("ep_start_sec" not in s or "ep_end_sec" not in s for s in raw_spans):
+        return None
+
+    ordered = sorted(raw_spans, key=lambda s: datetime.fromisoformat(s["wall_iso"]))
+    clusters: list[list[dict[str, Any]]] = [[ordered[0]]]
+    for sp in ordered[1:]:
+        prev_end = datetime.fromisoformat(clusters[-1][-1]["end_iso"])
+        cur_start = datetime.fromisoformat(sp["wall_iso"])
+        if (cur_start - prev_end).total_seconds() <= cue_gap_sec:
+            clusters[-1].append(sp)
+        else:
+            clusters.append([sp])
+
+    # Drop isolated 1-cue strays when multi-cue clusters exist so they don't punch random holes
+    multi = [c for c in clusters if len(c) >= 2]
+    if multi:
+        clusters = multi
+
+    scene_id = int(sc["scene_id"])
+    if len(clusters) <= 1:
+        c = clusters[0]
+        ls = datetime.fromisoformat(c[0]["wall_iso"]) - timedelta(seconds=cue_pad_sec)
+        le = datetime.fromisoformat(c[-1]["end_iso"]) + timedelta(seconds=cue_pad_sec)
+        ins_dt = datetime.fromisoformat(c[0]["wall_iso"])
+        target = f"chunk_{ins_dt.strftime('%Y%m%d_%H%M%S')}_{ep_id}_{scene_id:02d}.mp4"
+        return (
+            [(ls, le)],
+            [(float(sc["ep_start_sec"]), float(sc["ep_end_sec"]), ins_dt, target)],
+        )
+
+    # Group clusters monotonically in episode time; if a later live cluster overlaps
+    # the previous cluster's episode time (broadcast intercutting), attach its live span
+    # to the previous cluster so its livestream audio is still replaced without duplicating.
+    mono_clusters: list[dict[str, Any]] = []
+    for c in clusters:
+        ep_lo = min(float(x["ep_start_sec"]) for x in c)
+        ep_hi = max(float(x["ep_end_sec"]) for x in c)
+        live_s = datetime.fromisoformat(c[0]["wall_iso"])
+        live_e = datetime.fromisoformat(c[-1]["end_iso"])
+        if mono_clusters and ep_lo < mono_clusters[-1]["ep_hi"] - 2.0:
+            mono_clusters[-1]["live_spans"].append((live_s, live_e))
+            mono_clusters[-1]["ep_hi"] = max(mono_clusters[-1]["ep_hi"], ep_hi)
+            continue
+        mono_clusters.append(
+            {
+                "ins_dt": live_s,
+                "live_spans": [(live_s, live_e)],
+                "ep_lo": ep_lo,
+                "ep_hi": ep_hi,
+            }
+        )
+
+    ep_start_all = float(sc["ep_start_sec"])
+    ep_end_all = float(sc["ep_end_sec"])
+
+    if len(mono_clusters) <= 1 or (ep_end_all - ep_start_all) < float(len(mono_clusters)) + 0.05:
+        all_live_spans = [
+            (s - timedelta(seconds=cue_pad_sec), e + timedelta(seconds=cue_pad_sec))
+            for mc in mono_clusters
+            for s, e in mc["live_spans"]
+        ]
+        ins_dt = mono_clusters[0]["ins_dt"]
+        target = f"chunk_{ins_dt.strftime('%Y%m%d_%H%M%S')}_{ep_id}_{scene_id:02d}.mp4"
+        return (all_live_spans, [(ep_start_all, ep_end_all, ins_dt, target)])
+
+    n_clusters = len(mono_clusters)
+    cuts = [ep_start_all]
+    for cut_idx, (a, b) in enumerate(zip(mono_clusters, mono_clusters[1:]), start=1):
+        mid = round((a["ep_hi"] + b["ep_lo"]) / 2.0, 3)
+        lo = cuts[-1] + 1.0
+        hi = ep_end_all - float(n_clusters - cut_idx)
+        mid = round(max(lo, min(hi, mid)), 3)
+        cuts.append(mid)
+    cuts.append(ep_end_all)
+
+    live_spans: list[tuple[datetime, datetime]] = []
+    ep_slices: list[tuple[float, float, datetime, str]] = []
+    for idx, (mc, ep_s, ep_e) in enumerate(zip(mono_clusters, cuts[:-1], cuts[1:]), start=1):
+        if (ep_e - ep_s) < 0.5:
+            continue
+        for ls, le in mc["live_spans"]:
+            live_spans.append(
+                (ls - timedelta(seconds=cue_pad_sec), le + timedelta(seconds=cue_pad_sec))
+            )
+        part_name = (
+            f"chunk_{mc['ins_dt'].strftime('%Y%m%d_%H%M%S')}_{ep_id}_{scene_id:02d}{idx:02d}.mp4"
+        )
+        ep_slices.append((round(ep_s, 3), round(ep_e, 3), mc["ins_dt"], part_name))
+
+    return (live_spans, ep_slices) if ep_slices else None
+
+
 def apply_merge(
     alignment_path: Path,
     segments_dir: Path,
@@ -2818,6 +3021,10 @@ def apply_merge(
     cq: int = 21,
     include_wrappers: bool = False,
     min_remainder_sec: float = 2.0,
+    merge_mode: str = "scene",
+    merge_cue_gap: float = 60.0,
+    merge_cue_pad: float = 3.0,
+    keep_extended_ratio: float = 0.0,
 ) -> int:
     alignment = json.loads(alignment_path.read_text(encoding="utf-8"))
     ep_id = alignment["episode_id"]
@@ -2854,23 +3061,78 @@ def apply_merge(
     backup_dir.mkdir(parents=True, exist_ok=True)
     segments_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. Gather all livestream chunks overlapping matched spans
+    # 1. Plan per-scene livestream replacements and episode slice exports
     live_chunks = collect_livestream_chunks(segments_dir, include_episode_chunks=False)
     replaced_by_chunk: dict[str, list[tuple[float, float]]] = defaultdict(list)
     chunk_lookup = {c.name: c for c in live_chunks}
+    planned_ep_exports: list[tuple[int, float, float, datetime, str, str]] = []
 
     for sc in alignment["scenes"]:
-        if sc["status"] != "MATCHED_LIVE" or not sc.get("match"):
+        if sc["status"] == "SKIP_WRAPPER" and not include_wrappers:
             continue
-        ls = datetime.fromisoformat(sc["match"]["live_start_iso"])
-        le = datetime.fromisoformat(sc["match"]["live_end_iso"])
-        for ch in live_chunks:
-            ov_s = max(ls, ch.start_dt)
-            ov_e = min(le, ch.end_dt)
-            if (ov_e - ov_s).total_seconds() >= 0.5:
-                rel_s = max(0.0, (ov_s - ch.start_dt).total_seconds())
-                rel_e = min(ch.duration_sec, (ov_e - ch.start_dt).total_seconds())
-                replaced_by_chunk[ch.name].append((rel_s, rel_e))
+        sc_id = int(sc["scene_id"])
+        sc_status = str(sc["status"])
+
+        if sc_status == "MATCHED_LIVE" and sc.get("match"):
+            cov = float(sc["match"].get("live_coverage_ratio") or 1.0)
+            use_cue_split = (merge_mode == "cue") or (
+                keep_extended_ratio > 0.0 and cov < keep_extended_ratio
+            )
+            cue_plan = (
+                _plan_cue_mode_scene(
+                    sc,
+                    ep_id=ep_id,
+                    cue_gap_sec=merge_cue_gap,
+                    cue_pad_sec=merge_cue_pad,
+                )
+                if use_cue_split
+                else None
+            )
+            if use_cue_split and cue_plan is None:
+                print(
+                    f"[Merge Notice] Scene {sc_id:02d} fell back to scene mode "
+                    f"(re-run --episode if alignment JSON predates per-cue ep timestamps)."
+                )
+
+            if cue_plan is not None:
+                live_spans, ep_parts = cue_plan
+                if len(ep_parts) > 1:
+                    print(
+                        f"[Merge Cue-Mode] Scene {sc_id:02d}: split into {len(ep_parts)} sub-cluster(s), "
+                        f"preserving un-aired livestream gaps > {merge_cue_gap:.0f}s."
+                    )
+                for ls, le in live_spans:
+                    for ch in live_chunks:
+                        ov_s = max(ls, ch.start_dt)
+                        ov_e = min(le, ch.end_dt)
+                        if (ov_e - ov_s).total_seconds() >= 0.5:
+                            rel_s = max(0.0, (ov_s - ch.start_dt).total_seconds())
+                            rel_e = min(ch.duration_sec, (ov_e - ch.start_dt).total_seconds())
+                            replaced_by_chunk[ch.name].append((rel_s, rel_e))
+                for ep_s, ep_e, ins_dt, target_name in ep_parts:
+                    planned_ep_exports.append((sc_id, ep_s, ep_e, ins_dt, target_name, sc_status))
+                continue
+
+            ls = datetime.fromisoformat(sc["match"]["live_start_iso"])
+            le = datetime.fromisoformat(sc["match"]["live_end_iso"])
+            for ch in live_chunks:
+                ov_s = max(ls, ch.start_dt)
+                ov_e = min(le, ch.end_dt)
+                if (ov_e - ov_s).total_seconds() >= 0.5:
+                    rel_s = max(0.0, (ov_s - ch.start_dt).total_seconds())
+                    rel_e = min(ch.duration_sec, (ov_e - ch.start_dt).total_seconds())
+                    replaced_by_chunk[ch.name].append((rel_s, rel_e))
+
+        target_name = sc.get("target_chunk_name")
+        if target_name:
+            ins_dt = (
+                datetime.fromisoformat(sc["insert_dt_iso"])
+                if sc.get("insert_dt_iso")
+                else datetime.now()
+            )
+            planned_ep_exports.append(
+                (sc_id, float(sc["ep_start_sec"]), float(sc["ep_end_sec"]), ins_dt, target_name, sc_status)
+            )
 
     moved_files: list[dict[str, str]] = []
     created_files: list[str] = []
@@ -2939,36 +3201,31 @@ def apply_merge(
                     )
                     created_files.append(str(part_json))
 
-        # 3. Encode kept episode scenes into segments/
-        for sc in alignment["scenes"]:
-            if sc["status"] == "SKIP_WRAPPER" and not include_wrappers:
-                continue
-            target_name = sc.get("target_chunk_name")
-            if not target_name:
-                continue
+        # 3. Encode kept episode scenes (or cue-mode sub-slices) into segments/
+        used_targets: set[str] = set()
+        for sc_id, ep_s, ep_e, ep_dt, target_name, ep_status in planned_ep_exports:
+            while target_name in used_targets or (segments_dir / target_name).exists():
+                ep_dt = ep_dt + timedelta(seconds=1)
+                suffix = target_name.split(f"_{ep_id}_", 1)[-1]
+                target_name = f"chunk_{ep_dt.strftime('%Y%m%d_%H%M%S')}_{ep_id}_{suffix}"
+            used_targets.add(target_name)
+
             out_mp4 = segments_dir / target_name
             out_srt = out_mp4.with_suffix(".srt")
-            ep_s = float(sc["ep_start_sec"])
-            ep_e = float(sc["ep_end_sec"])
-            print(f"[Merge] Encoding scene {sc['scene_id']:02d} ({fmt_hms(ep_s)}-{fmt_hms(ep_e)}) -> {out_mp4.name}")
+            print(f"[Merge] Encoding scene {sc_id:02d} ({fmt_hms(ep_s)}-{fmt_hms(ep_e)}) -> {out_mp4.name}")
             if _encode_slice(video_path, ep_s, ep_e - ep_s, out_mp4, codec=codec, cq=cq):
                 created_files.append(str(out_mp4))
                 _slice_srt_for_window(ep_srt_cues, ep_s, ep_e, out_srt)
                 created_files.append(str(out_srt))
-                ep_dt = (
-                    datetime.fromisoformat(sc["insert_dt_iso"])
-                    if sc.get("insert_dt_iso")
-                    else (parse_chunk_dt_safe(out_mp4) or datetime.now())
-                )
                 out_json = _write_trimmer_sidecar_json(
-                    out_mp4, out_srt, ep_dt, is_episode=True
+                    out_mp4, out_srt, ep_dt, is_episode=True, episode_status=ep_status
                 )
                 created_files.append(str(out_json))
                 encoded_scenes += 1
 
     finally:
         _save_manifest()
-        
+
     print(
         f"[Done] Merged {ep_id}: encoded {encoded_scenes} episode scene(s), "
         f"archived {len(moved_files)} replaced file(s) -> {backup_dir}"
@@ -3308,6 +3565,24 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--codec", choices=("h264_nvenc", "libx264"), default="h264_nvenc", help="Encoder for merged slices (default: h264_nvenc).")
     ap.add_argument("--cq", type=int, default=21, help="NVENC CQ / x264 CRF quality target (default: 21).")
     ap.add_argument("--include-wrappers", action="store_true", help="Also export recap/teaser WRAPPER scenes during --apply-merge.")
+    ap.add_argument(
+        "--merge-mode",
+        choices=("scene", "cue"),
+        default="scene",
+        help="Replace full matched livestream scenes ('scene') or only bridged cue clusters ('cue') to keep un-aired livestream depth.",
+    )
+    ap.add_argument(
+        "--merge-cue-gap",
+        type=float,
+        default=60.0,
+        help="In --merge-mode cue (or --keep-extended), preserve un-aired livestream gaps longer than this many seconds (default: 60).",
+    )
+    ap.add_argument(
+        "--merge-cue-pad",
+        type=float,
+        default=3.0,
+        help="Padding (sec) around each replaced cue cluster in --merge-mode cue (default: 3.0).",
+    )
 
     # Unseen-only export
     ap.add_argument("--exclude-episodes", nargs="+", type=Path, default=None, help="Alignment JSON(s) to subtract for unseen-only export.")
@@ -3336,6 +3611,10 @@ def main(argv: list[str] | None = None) -> int:
             codec=args.codec,
             cq=args.cq,
             include_wrappers=args.include_wrappers,
+            merge_mode=args.merge_mode,
+            merge_cue_gap=args.merge_cue_gap,
+            merge_cue_pad=args.merge_cue_pad,
+            keep_extended_ratio=args.keep_extended,
         )
 
     if args.exclude_episodes:

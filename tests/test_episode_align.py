@@ -1468,7 +1468,9 @@ class TestPass2HardeningMergeAndStitch(unittest.TestCase):
                 patch.object(trimmer, "process_chunk", side_effect=fake_process),
             ):
                 prev_done = trimmer.producers_done_event.is_set()
+                prev_shutdown = trimmer.shutdown_event.is_set()
                 trimmer.producers_done_event.set()
+                trimmer.shutdown_event.clear()
                 try:
                     # Only live_chunk should be seen as unprocessed and processed; all _ep10_* chunks are ignored
                     self.assertTrue(trimmer._has_unprocessed_chunks())
@@ -1481,6 +1483,123 @@ class TestPass2HardeningMergeAndStitch(unittest.TestCase):
                 finally:
                     if not prev_done:
                         trimmer.producers_done_event.clear()
+                    if prev_shutdown:
+                        trimmer.shutdown_event.set()
+                        
+    def test_21_ep_only_slotting_weak_hint_pair_rescue_and_prompt_isolation(self):
+        import episode_align as ea
+        import find_comedy_candidates as fcc
+        import map_studio_moments as msm
+
+        # 1. Markdown italic stripping leaves mid-word asterisks intact
+        self.assertEqual(
+            msm._clean_inline_title("107. Anita's Safari on *I'm a Celebrity*"),
+            "Anita's Safari on I'm a Celebrity",
+        )
+        self.assertEqual(
+            msm._clean_inline_title("Ebony's f*ck and sh*t rant"),
+            "Ebony's f*ck and sh*t rant",
+        )
+
+        # 2. Weak hint ignores game countdown boilerplate
+        t0 = datetime(2026, 11, 5, 23, 0, 0)
+        lc = ea.LiveCue(
+            idx=0,
+            chunk_name="chunk_20261105_231100.mp4",
+            chunk_path="chunk_20261105_231100.mp4",
+            chunk_start=5.0,
+            chunk_end=8.0,
+            wall_dt=t0 + timedelta(minutes=11, seconds=5),
+            end_dt=t0 + timedelta(minutes=11, seconds=8),
+            speaker="Big Brother",
+            text="Three two one on the sound of the klaxon go",
+            norm_text=ea.normalize_text("Three two one on the sound of the klaxon go"),
+            tokens=ea.tokenize("Three two one on the sound of the klaxon go"),
+        )
+        sh_idx = {sh: [0] for sh in ea.make_shingles(lc.tokens, n=3)}
+        ep_cues = {
+            0: {
+                "idx": 0, "start": 10.0, "end": 13.0,
+                "text": "Three two one on the sound of the klaxon go",
+                "speaker": "Big Brother", "is_sdh_only": False,
+                "is_narrator": False, "is_recap": False, "is_ad_replay": False,
+            }
+        }
+        self.assertIsNone(
+            ea._find_weak_live_hint(
+                [0], ep_cues, [lc], sh_idx, t0, t0 + timedelta(minutes=20)
+            )
+        )
+
+        # 3. High-confidence tight 2-cue rescue (e.g. 29-second FNG win + Diary Room)
+        lc1 = ea.LiveCue(
+            idx=0, chunk_name="c1.mp4", chunk_path="c1.mp4", chunk_start=1.0, chunk_end=5.0,
+            wall_dt=t0 + timedelta(minutes=8, seconds=45),
+            end_dt=t0 + timedelta(minutes=8, seconds=49),
+            speaker="Big Brother",
+            text="Heath and Tahlia you completed the course in 29 seconds",
+            norm_text=ea.normalize_text("Heath and Tahlia you completed the course in 29 seconds"),
+            tokens=ea.tokenize("Heath and Tahlia you completed the course in 29 seconds"),
+        )
+        lc2 = ea.LiveCue(
+            idx=1, chunk_name="c1.mp4", chunk_path="c1.mp4", chunk_start=6.0, chunk_end=10.0,
+            wall_dt=t0 + timedelta(minutes=8, seconds=51),
+            end_dt=t0 + timedelta(minutes=8, seconds=55),
+            speaker="Big Brother",
+            text="Congratulations Heath and Tahlia you have won Friday Night Games",
+            norm_text=ea.normalize_text("Congratulations Heath and Tahlia you have won Friday Night Games"),
+            tokens=ea.tokenize("Congratulations Heath and Tahlia you have won Friday Night Games"),
+        )
+        pair_sh: dict[str, list[int]] = {}
+        for lcue in (lc1, lc2):
+            for sh in ea.make_shingles(lcue.tokens, n=3):
+                pair_sh.setdefault(sh, []).append(lcue.idx)
+        ep_pair = {
+            0: {"idx": 0, "start": 1.0, "end": 5.0, "text": lc1.text, "speaker": "Big Brother"},
+            1: {"idx": 1, "start": 6.0, "end": 10.0, "text": lc2.text, "speaker": "Big Brother"},
+        }
+        res = ea.match_scene_to_livestream(
+            {"cue_indices": [0, 1], "speech_sec": 8.0},
+            ep_pair,
+            [lc1, lc2],
+            pair_sh,
+            min_match_cues=3,
+            cast_names={"heath", "tahlia"},
+        )
+        self.assertIsNotNone(res)
+        self.assertEqual(res["matched_cue_count"], 2)
+
+        # 4. find_comedy_candidates isolates EPISODE_ONLY chunks and tags [EP11-ONLY]
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            c_a = d / "chunk_20261105_163000.mp4"
+            c_ep = d / "chunk_20261105_163106_ep11_20.mp4"
+            c_b = d / "chunk_20261105_163303.mp4"
+            for p in (c_a, c_ep, c_b):
+                p.write_bytes(b"x")
+            c_ep.with_suffix(".json").write_text(
+                json.dumps({"chunk": c_ep.name, "is_episode": True, "episode_status": "EPISODE_ONLY"}),
+                encoding="utf-8",
+            )
+            with patch.object(fcc, "probe_media_duration_cached", return_value=55.0):
+                groups = fcc.group_chunks_into_blocks([c_a, c_ep, c_b], max_gap_sec=90.0)
+            self.assertEqual([[p.name for p in g] for g in groups], [[c_a.name], [c_ep.name], [c_b.name]])
+
+            blk = fcc.AudioBlock(
+                block_index=0,
+                wav_path=d / "b.wav",
+                duration_sec=55.0,
+                segments=[fcc.ChunkSegment(src_path=c_ep, start_dt=t0, timeline_start=0.0, timeline_end=55.0)],
+            )
+            cues_map = {
+                0: [{
+                    "block_start": 1.0, "block_end": 4.0, "chunk": c_ep.name,
+                    "chunk_start": 1.0, "chunk_end": 4.0, "time": "16:31:07",
+                    "text": "Ebony has made her choice.",
+                }]
+            }
+            lines_by_blk, _ = fcc.build_tagged_transcript_index([blk], cues_map, {0: []})
+            self.assertIn("[EP11-ONLY]", lines_by_blk[0][0].format_for_prompt())
 
 
 if __name__ == "__main__":

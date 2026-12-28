@@ -60,7 +60,23 @@ except ModuleNotFoundError:
     BURNED_DIR = Path("burned")
     CHUNK_NAME_REGEX = re.compile(r"^chunk_(\d{8}_\d{6})\.mp4$")
 
-EPISODE_SCENE_CHUNK_RE = re.compile(r"_ep\d+_\d+\.mp4$", re.IGNORECASE)
+# Numeric suffix only: broadcast episode scenes/sub-slices (non-numeric _head/_tail/_keepN are livestream remainders)
+EPISODE_SCENE_CHUNK_RE = re.compile(r"_(ep\d+)_\d+\.mp4$", re.IGNORECASE)
+
+
+def _read_episode_chunk_status(chunk_path: Path) -> str | None:
+    """Reads `episode_status` ('EPISODE_ONLY' / 'MATCHED_LIVE') from a merged episode chunk's .json sidecar."""
+    if not EPISODE_SCENE_CHUNK_RE.search(chunk_path.name):
+        return None
+    json_p = chunk_path.with_suffix(".json")
+    if not json_p.exists():
+        return None
+    try:
+        data = json.loads(json_p.read_text(encoding="utf-8"))
+        st = data.get("episode_status")
+        return str(st) if st else None
+    except Exception:
+        return None
 
 
 SAMPLE_RATE = 32000
@@ -76,6 +92,21 @@ DRAMA_CUE_RE = re.compile(
     r"nominate|nomination|eviction|fight|liar|fake|snake)\b|!{2,}",
     re.IGNORECASE,
 )
+HEARTFELT_CUE_RE = re.compile(
+    r"\b(crying|start crying|tears|tear up|miss (?:my|them|home)|family photo\w*|"
+    r"growing up|childhood|diagnos\w*|blind(?:ness)?|representation|"
+    r"feel(?:s|ing)? (?:terrible|guilty|alone|betrayed|hurt)|"
+    r"(?:didn'?t )?have (?:his|her|my|your) back|"
+    r"(?:got|have) a crush|open(?:ed|ing)? up|vulnerable|heartbreak|proud of)\b",
+    re.IGNORECASE,
+)
+STORY_CUE_RE = re.compile(
+    r"\b(friday night games?|head of house|save power|double eviction|"
+    r"alliance|blindside|set[- ]?up|gaslight\w*|manipulat\w*|hypocri\w*|"
+    r"double standard|would have (?:saved|dropped)|punishment|trophy|"
+    r"final round|clinched?)\b",
+    re.IGNORECASE,
+)
 SWEAR_CUE_RE = re.compile(
     r"\b(fuck\w*|shit\w*|bullshit|asshole|bloody)\b",
     re.IGNORECASE,
@@ -87,42 +118,55 @@ PANNS_LAUGHTER_LABELS = {
     "Snicker",
     "Chuckle, chortle",
     "Belly laugh",
-    "Cackle, snicker",
 }
 
 SIGNAL_BASE_WEIGHTS = {
     "laughter": 3.0,
     "banter": 2.5,
+    "heartfelt_cue": 1.75,
     "rms_spike": 1.5,
     "comedy_cue": 1.25,
     "drama_cue": 1.25,
+    "story_cue": 1.25,
     "swear_cue": 0.75,
     "comedic_beat": 0.5,
 }
-WEAK_ONLY_SIGNALS = {"comedic_beat", "swear_cue"}
+WEAK_ONLY_SIGNALS = {"comedic_beat", "swear_cue", "rms_spike"}
 
-GEMINI_VALID_CATEGORIES = ("Comedy", "MaskSlip", "Confrontation", "Shocking")
+GEMINI_VALID_CATEGORIES = (
+    "Comedy",
+    "Heartfelt",
+    "StoryBeat",
+    "MaskSlip",
+    "Confrontation",
+    "Shocking",
+)
 
 GEMINI_SYSTEM_PROMPT = """You are an expert reality-TV story editor reviewing a Big Brother Australia transcript window.
 Each line has a unique integer line ID marker like [L0142] and optional inline audio tags ([LAUGH 0.82], [BANTER], [RMS +12.4dB]).
 
 TASK:
-Find EVERY genuinely entertaining, funny, awkward, or high-tension scene in this window. Do NOT summarize or limit yourself to only the top 1-2 moments; high recall matters, while cutting out mundane small talk, chores, repetitive filler, and dead air.
+Find EVERY episode-worthy scene in this window—comedy, drama, heartfelt character moments, and storyline glue. Do NOT bias exclusively toward fights or gossip, and do NOT limit yourself to only the top 1-2 moments; high recall across all six categories matters, while still cutting mundane small talk, routine chores, repetitive filler, and dead air.
 
 CATEGORIES:
-- Comedy: jokes, witty banter, deadpan sarcasm, absurd misunderstandings, pranks, social awkwardness, physical mishaps, or moments that make housemates laugh.
-- MaskSlip: sudden tone shifts, passive-aggression, hypocrisy, gossip/backstabbing, or someone losing composure.
-- Confrontation: heated arguments, personal insults, raised voices, direct call-outs, eviction/nomination tension.
-- Shocking: blunt, taboo, or unexpectedly honest remarks/actions causing awkwardness or backlash.
+- Comedy: jokes, witty banter, deadpan sarcasm, vivid funny personal anecdotes/stories, absurd verbal slips or misunderstandings, ironic callbacks/contrasts, pranks, physical mishaps, or playful game/celebration moments.
+- Heartfelt: genuine vulnerability, tears or emotional breakthroughs, moving family/childhood/immigrant/health stories, Big Brother lore, comforting a housemate, sincere guilt/regret, or genuine romantic crushes and confessions.
+- StoryBeat: key narrative glue that bridges arcs—private admissions of loyalty or hurt, nickname/feud origins, surprising backstory or past-career reveals, alliance shifts, or decisive game/challenge rounds and trophy celebrations.
+- MaskSlip: sudden tone shifts, passive-aggression, hypocrisy, shameless double standards, oblivious ego/privilege slips, gossip/backstabbing, plotting, or someone losing composure.
+- Confrontation: heated arguments, personal insults, raised voices, direct call-outs, eviction/nomination clashes.
+- Shocking: blunt, taboo, wildly out-of-pocket, or unexpectedly honest remarks/actions causing awkwardness or backlash.
 
-CRITICAL ANTI-MID-CUT BOUNDARY RULES:
+CRITICAL BOUNDARY & COMPLETENESS RULES:
 1. NEVER output timestamps or chunk filenames. Return ONLY exact integer line IDs (start_line, end_line) from the [L####] markers present in the input.
-2. SETUP RULE: Set start_line to the FIRST line where the topic, joke setup, or tension begins (even if 5-15 lines before the punchline or outburst). Never start mid-sentence or mid-argument.
-3. FALLOUT RULE: Set end_line to the LAST line of the reaction, laughter, awkward silence, or topic shift. Never stop immediately on the punchline or mid-sentence.
-4. MERGE RULE: If two beats belong to the same ongoing scene separated by less than ~30 seconds of filler, merge them into one continuous [start_line, end_line] scene.
-5. ACOUSTIC CLUES: Treat [LAUGH], [BANTER], and [RMS] tags as strong hints to inspect surrounding lines, but still reject boring false positives (e.g., loud doors, singing, mic bumps, coughing) and still keep quiet deadpan or passive-aggressive scenes that have no tags.
-6. RATING: Rate each kept scene 1 to 5 (3 = solid clip, 4 = strong highlight, 5 = must-include standout). Return an empty scenes list if nothing in the window is worth keeping.
-7. TITLE: Write a short, punchy 4-10 word chapter title without category prefixes or hashtags.
+2. SETUP RULE: Set start_line to the FIRST line where the topic, anecdote, crush setup, joke, or tension begins (even if 5-15 lines before the punchline or outburst). Never start mid-sentence or mid-argument.
+3. FALLOUT RULE: Set end_line to the LAST line of the reaction, laughter, emotional takeaway, awkward silence, or topic shift. Never cut off immediately on the punchline or mid-sentence.
+4. TONAL-PIVOT RULE: When a conversation pivots tone (e.g., comedy rant -> heartfelt personal dream, playful teasing -> genuine romantic confession, drama debrief -> quiet vulnerability), NEVER drop the quieter half. Either extend [start_line, end_line] to cover the full arc or emit a second immediately adjacent scene with its own category.
+5. MERGE RULE: If two beats belong to the same ongoing scene separated by less than ~30 seconds of filler, merge them into one continuous [start_line, end_line] scene.
+6. SPARSE-DIALOGUE & SHORT GEMS: Keep decisive challenge/game rounds, physical comedy, trophy celebrations, ironic callbacks, and sharp 5-15 line deadpan contrasts even when dialogue is brief or untagged.
+7. ACOUSTIC CLUES: Treat [LAUGH], [BANTER], and [RMS] tags as strong hints to inspect surrounding lines, but still reject boring false positives (doors, singing, mic bumps, coughing) and still keep quiet heartfelt, deadpan, or passive-aggressive scenes that have no tags.
+8. RATING: Rate each kept scene 1 to 5 (3 = solid clip or useful story glue, 4 = strong highlight or moving character moment, 5 = must-include centerpiece). Return an empty scenes list if nothing in the window is worth keeping.
+9. TITLE: Write a short, punchy 4-10 word chapter title without category prefixes or hashtags.
+10. BROADCAST INSERT TAGS: Lines tagged [EP##] or [EP##-ONLY] come from the broadcast episode (Diary Rooms, voiceovers, or un-aired scenes slotted into nearby mute gaps). Never swallow an unrelated [EP##-ONLY] insert into the middle of an ongoing livestream conversation—emit it as its own separate scene if it is worth keeping.
 """
 
 
@@ -327,8 +371,9 @@ def group_chunks_into_blocks(
 ) -> list[list[Path]]:
     """
     Splits chronologically sorted chunks into contiguous blocks:
-    - Starts a new block whenever a real wall-clock gap exceeds `max_gap_sec`
-      (prevents merging across relocated FISH_CAM/MUTE/AD gaps).
+    - Starts a new block whenever a real wall-clock gap exceeds `max_gap_sec`.
+    - Isolates standalone EPISODE_ONLY inserts (and episode/livestream switches across
+      >20s gaps) so AI Studio never merges an unrelated broadcast clip into a livestream chat.
     - Caps block length at `max_block_minutes` to keep WAV RAM & 3GB VRAM usage bounded.
     """
     if not chunks:
@@ -339,6 +384,8 @@ def group_chunks_into_blocks(
     cur_block: list[Path] = []
     cur_block_dur = 0.0
     prev_end_dt: datetime | None = None
+    prev_is_ep = False
+    prev_is_ep_only = False
 
     for chunk in chunks:
         c_start = parse_chunk_start_dt(chunk)
@@ -346,13 +393,16 @@ def group_chunks_into_blocks(
         if c_dur <= 0.0:
             continue
 
-        gap_exceeded = (
-            prev_end_dt is not None
-            and (c_start - prev_end_dt).total_seconds() > max_gap_sec
-        )
+        cur_is_ep = bool(EPISODE_SCENE_CHUNK_RE.search(chunk.name))
+        cur_is_ep_only = cur_is_ep and (_read_episode_chunk_status(chunk) == "EPISODE_ONLY")
+        wall_gap = (c_start - prev_end_dt).total_seconds() if prev_end_dt is not None else 0.0
+
+        gap_exceeded = prev_end_dt is not None and wall_gap > max_gap_sec
+        ep_only_boundary = bool(cur_block) and (cur_is_ep_only or prev_is_ep_only)
+        ep_gap_boundary = bool(cur_block) and (cur_is_ep != prev_is_ep) and wall_gap > 20.0
         dur_exceeded = bool(cur_block) and (cur_block_dur + c_dur) > max_block_sec
 
-        if cur_block and (gap_exceeded or dur_exceeded):
+        if cur_block and (gap_exceeded or ep_only_boundary or ep_gap_boundary or dur_exceeded):
             blocks.append(cur_block)
             cur_block = []
             cur_block_dur = 0.0
@@ -360,6 +410,8 @@ def group_chunks_into_blocks(
         cur_block.append(chunk)
         cur_block_dur += c_dur
         prev_end_dt = c_start + timedelta(seconds=c_dur)
+        prev_is_ep = cur_is_ep
+        prev_is_ep_only = cur_is_ep_only
 
     if cur_block:
         blocks.append(cur_block)
@@ -542,15 +594,15 @@ def detect_rms_spikes(
     sr: int = SAMPLE_RATE,
     hop_sec: float = 0.5,
     baseline_steps: int = 10,
-    min_jump_db: float = 9.0,
-    min_peak_db: float = -28.0,
-    cooldown_sec: float = 5.0,
-    pad_before: float = 8.0,
-    pad_after: float = 8.0,
+    min_jump_db: float = 11.0,
+    min_peak_db: float = -20.0,
+    cooldown_sec: float = 10.0,
+    pad_before: float = 6.0,
+    pad_after: float = 6.0,
 ) -> list[RawTrigger]:
     """
-    Port of content.js sampleAudioRms() + rolling-median loudness spike detector.
-    Flags sudden volume jumps >= `min_jump_db` above a rolling median baseline.
+    Rolling-median loudness spike detector anchored to block-level dialogue loudness
+    so normal speech resuming after a quiet pause doesn't fire false spikes.
     """
     hop_samples = max(1, int(round(hop_sec * sr)))
     n_hops = len(audio) // hop_samples
@@ -561,6 +613,10 @@ def detect_rms_spikes(
     rms = np.sqrt(np.mean(frames.astype(np.float64) ** 2, axis=1))
     db = 20.0 * np.log10(np.maximum(rms, 1e-5))
 
+    active_db = db[db > -45.0]
+    block_floor_db = float(np.percentile(active_db, 75)) + 3.0 if len(active_db) >= 20 else min_peak_db
+    eff_min_peak = max(min_peak_db, block_floor_db)
+
     hits: list[RawTrigger] = []
     cooldown_steps = max(1, int(round(cooldown_sec / hop_sec)))
     i = baseline_steps
@@ -568,16 +624,14 @@ def detect_rms_spikes(
         baseline_db = float(np.median(db[i - baseline_steps : i]))
         curr_db = float(db[i])
         jump = curr_db - baseline_db
-        if jump >= min_jump_db and curr_db > min_peak_db:
+        if jump >= min_jump_db and curr_db > eff_min_peak:
             t = i * hop_sec
-            raw_s = max(0.0, t - 1.5)
-            raw_e = t + 3.0
             hits.append(
                 RawTrigger(
                     start_sec=max(0.0, t - pad_before),
                     end_sec=t + pad_after,
-                    raw_start_sec=raw_s,
-                    raw_end_sec=raw_e,
+                    raw_start_sec=max(0.0, t - 0.5),
+                    raw_end_sec=t + 1.5,
                     signal_type="rms_spike",
                     tag=f"rms_spike(+{jump:.1f}dB,peak={curr_db:.1f}dB)",
                     strength=round(jump, 2),
@@ -785,6 +839,34 @@ def detect_transcript_cues(
             )
             matched_primary = True
 
+        if HEARTFELT_CUE_RE.search(clean):
+            hits.append(
+                RawTrigger(
+                    start_sec=max(0.0, s - max(pad_before, 15.0)),
+                    end_sec=e + max(pad_after, 15.0),
+                    raw_start_sec=s,
+                    raw_end_sec=e,
+                    signal_type="heartfelt_cue",
+                    tag=f'heartfelt_cue("{clean[:28]}")',
+                    strength=1.0,
+                )
+            )
+            matched_primary = True
+
+        if STORY_CUE_RE.search(clean):
+            hits.append(
+                RawTrigger(
+                    start_sec=max(0.0, s - pad_before),
+                    end_sec=e + pad_after,
+                    raw_start_sec=s,
+                    raw_end_sec=e,
+                    signal_type="story_cue",
+                    tag=f'story_cue("{clean[:28]}")',
+                    strength=1.0,
+                )
+            )
+            matched_primary = True
+
         if SWEAR_CUE_RE.search(clean):
             hits.append(
                 RawTrigger(
@@ -849,10 +931,10 @@ def _install_use_auth_token_shim() -> None:
 def run_panns_across_blocks(
     blocks: list[AudioBlock],
     device: str = "cuda",
-    prob_threshold: float = 0.35,
+    prob_threshold: float = 0.20,
     chunk_sec: float = 30.0,
-    pad_before: float = 20.0,
-    pad_after: float = 15.0,
+    pad_before: float = 8.0,
+    pad_after: float = 8.0,
 ) -> dict[int, list[RawTrigger]]:
     """
     Loads PANNs SoundEventDetection ONCE, scans all blocks, and immediately frees VRAM.
@@ -966,12 +1048,12 @@ def run_pyannote_across_blocks(
     blocks: list[AudioBlock],
     hf_token: str,
     device: str = "cuda",
-    window_sec: float = 30.0,
+    window_sec: float = 20.0,
     step_sec: float = 10.0,
-    min_turns_per_window: int = 7,
-    min_overlap_sec: float = 1.5,
-    pad_before: float = 20.0,
-    pad_after: float = 15.0,
+    min_turns_per_window: int = 12,
+    min_overlap_sec: float = 4.0,
+    pad_before: float = 8.0,
+    pad_after: float = 8.0,
     active_block_indices: set[int] | None = None,
 ) -> dict[int, list[RawTrigger]]:
     """
@@ -1061,7 +1143,7 @@ def _score_and_classify_triggers(events: list[RawTrigger]) -> tuple[float, str, 
         strength_bonus = 0.0
         if sig_type == "laughter":
             max_p = max(g.strength for g in group)
-            strength_bonus = min(1.5, max(0.0, (max_p - 0.35) * 2.5))
+            strength_bonus = min(1.5, max(0.0, (max_p - 0.20) * 3.0))
         elif sig_type == "rms_spike":
             max_jump = max(g.strength for g in group)
             strength_bonus = 0.6 if max_jump >= 14.0 else 0.0
@@ -1077,12 +1159,17 @@ def _score_and_classify_triggers(events: list[RawTrigger]) -> tuple[float, str, 
     has_laughter = "laughter" in by_type
     has_comedy_text = "comedy_cue" in by_type
     has_drama_text = "drama_cue" in by_type
-    has_swear = "swear_cue" in by_type
+    has_heartfelt = "heartfelt_cue" in by_type
+    has_story = "story_cue" in by_type
 
     if (has_laughter or has_comedy_text) and has_drama_text:
         category = "comedy_drama"
-    elif has_drama_text or (has_swear and not has_laughter and not has_comedy_text):
+    elif has_heartfelt and not has_drama_text and not has_laughter:
+        category = "heartfelt"
+    elif has_drama_text:
         category = "drama"
+    elif has_story and not has_laughter and not has_comedy_text:
+        category = "story"
     else:
         category = "comedy"
 
@@ -1141,7 +1228,7 @@ def merge_block_triggers(
     block: AudioBlock,
     triggers: list[RawTrigger],
     block_cues: list[dict[str, Any]],
-    merge_gap: float = 10.0,
+    merge_gap: float = 5.0,
     min_score: float = 2.0,
     keep_weak: bool = False,
 ) -> list[dict[str, Any]]:
@@ -1284,6 +1371,11 @@ def build_tagged_transcript_index(
             if tr.signal_type in ("laughter", "rms_spike", "banter")
         ]
 
+        seg_ep_status = {
+            seg.src_path.name: _read_episode_chunk_status(seg.src_path)
+            for seg in blk.segments
+        }
+
         # Build draft entries (real SRT cues + virtual non-speech audio bursts)
         entries: list[dict[str, Any]] = []
         for c in raw_cues:
@@ -1291,9 +1383,16 @@ def build_tagged_transcript_index(
             b_e = float(c["block_end"])
             overlapping = [
                 tr for tr in audio_triggers
-                if tr.raw_end_sec >= (b_s - audio_attach_pad_sec)
-                and tr.raw_start_sec <= (b_e + audio_attach_pad_sec)
+                if tr.raw_end_sec >= (b_s - (audio_attach_pad_sec if tr.signal_type == "laughter" else 0.5))
+                and tr.raw_start_sec <= (b_e + (audio_attach_pad_sec if tr.signal_type == "laughter" else 0.5))
             ]
+            ep_tags: list[str] = []
+            m_ep = EPISODE_SCENE_CHUNK_RE.search(c["chunk"])
+            if m_ep:
+                ep_label = m_ep.group(1).upper()
+                ep_tags.append(
+                    f"[{ep_label}-ONLY]" if seg_ep_status.get(c["chunk"]) == "EPISODE_ONLY" else f"[{ep_label}]"
+                )
             entries.append(
                 {
                     "block_start": b_s,
@@ -1305,7 +1404,7 @@ def build_tagged_transcript_index(
                     "wall_iso": c.get("wall_iso"),
                     "end_iso": c.get("end_iso"),
                     "text": c["text"],
-                    "audio_tags": _format_inline_audio_tags(overlapping),
+                    "audio_tags": ep_tags + _format_inline_audio_tags(overlapping),
                     "is_virtual": False,
                 }
             )
@@ -1503,8 +1602,9 @@ def build_gemini_windows_from_candidates(
         w_idx = len(windows) + 1
         prompt = (
             "Review the following numbered & audio-tagged candidate transcript excerpts.\n"
-            "Keep every genuinely entertaining Comedy/MaskSlip/Confrontation/Shocking scene, "
-            "trim off boring preamble/postamble using exact [L####] line IDs, and reject boring false positives.\n\n"
+            "Keep every episode-worthy Comedy, Heartfelt, StoryBeat, MaskSlip, Confrontation, or Shocking scene, "
+            "trim off boring preamble/postamble using exact [L####] line IDs, preserve tonal pivots, "
+            "and reject boring false positives.\n\n"
             + "\n\n".join(cur_parts)
         )
         windows.append(
@@ -1554,7 +1654,7 @@ def build_gemini_sliding_windows(
         cur_ids: set[int] = set()
         cur_blocks: set[int] = set()
         cur_chars = 0
-        overlap_lines = max(6, min(30, int(round(overlap_min * 3))))
+        overlap_lines = max(15, min(60, int(round(overlap_min * 8))))
 
         def _flush_packed() -> None:
             nonlocal cur_parts, cur_ids, cur_blocks, cur_chars
@@ -1562,8 +1662,10 @@ def build_gemini_sliding_windows(
                 return
             w_idx = len(windows) + 1
             prompt = (
-                "Review this full numbered & audio-tagged transcript batch and extract "
-                "every scene worth keeping using exact [L####] line IDs.\n\n"
+                "Review this full numbered & audio-tagged transcript batch and extract EVERY "
+                "episode-worthy scene (Comedy, Heartfelt, StoryBeat, MaskSlip, Confrontation, Shocking) "
+                "using exact [L####] line IDs—including quiet character/lore stories, arc-bridging debriefs, "
+                "tonal pivots, callbacks, and decisive game rounds.\n\n"
                 + "\n\n".join(cur_parts)
             )
             windows.append(
@@ -1796,7 +1898,7 @@ def call_gemini_refine_windows(
         ) from e
 
     class GeminiScene(BaseModel):
-        category: Literal["Comedy", "MaskSlip", "Confrontation", "Shocking"]
+        category: Literal["Comedy", "Heartfelt", "StoryBeat", "MaskSlip", "Confrontation", "Shocking"]
         title: str
         start_line: int
         end_line: int
@@ -1961,7 +2063,11 @@ def resolve_gemini_scenes(
         raw_cat = str(sc.get("category", "Comedy")).strip()
         cat = raw_cat if raw_cat in GEMINI_VALID_CATEGORIES else "Comedy"
         title = re.sub(r"^[\s#\-*:]+", "", str(sc.get("title", "")).strip())
-        title = re.sub(r"^(?:Comedy|MaskSlip|Confrontation|Shocking)\s*:\s*", "", title, flags=re.IGNORECASE)
+        cat_prefix_re = re.compile(
+            r"^(?:" + "|".join(re.escape(c) for c in GEMINI_VALID_CATEGORIES) + r")\s*:\s*",
+            re.IGNORECASE,
+        )
+        title = cat_prefix_re.sub("", title)
         if not title:
             title = f"{cat} Moment at {start_ln.wall_time}"
         reason = " ".join(str(sc.get("reason", "")).split())
@@ -2199,6 +2305,8 @@ def write_highlights_spec(
         ("comedy", "Comedy Candidates"),
         ("comedy_drama", "Comedy & Chaos"),
         ("drama", "Drama / Arguments"),
+        ("heartfelt", "Heartfelt & Character"),
+        ("story", "Storyline & Game Beats"),
     ]
 
     def _emit_candidate(cand: dict[str, Any]) -> None:
@@ -2387,19 +2495,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
 
     tuning = p.add_argument_group("Local thresholds & scoring")
-    tuning.add_argument("--laugh-prob", type=float, default=0.35, help="PANNs laughter probability threshold.")
-    tuning.add_argument("--rms-jump-db", type=float, default=9.0, help="Min dB jump above rolling median.")
-    tuning.add_argument("--rms-min-db", type=float, default=-28.0, help="Min absolute RMS dBFS for spikes.")
-    tuning.add_argument("--min-turns", type=int, default=7, help="Pyannote speaker switches per 30s window.")
-    tuning.add_argument("--min-overlap", type=float, default=1.5, help="Pyannote overlapping speech sec/window.")
-    tuning.add_argument("--pad-before", type=float, default=20.0, help="Lead-in pad (sec) for local audio triggers.")
-    tuning.add_argument("--pad-after", type=float, default=15.0, help="Tail pad (sec) for local audio triggers.")
-    tuning.add_argument("--merge-gap", type=float, default=10.0, help="Merge local triggers within this many seconds.")
+    tuning.add_argument("--laugh-prob", type=float, default=0.20, help="PANNs laughter probability threshold.")
+    tuning.add_argument("--rms-jump-db", type=float, default=11.0, help="Min dB jump above rolling median.")
+    tuning.add_argument("--rms-min-db", type=float, default=-20.0, help="Min absolute RMS dBFS for spikes.")
+    tuning.add_argument("--min-turns", type=int, default=12, help="Pyannote speaker switches per 20s window.")
+    tuning.add_argument("--min-overlap", type=float, default=4.0, help="Pyannote overlapping speech sec/window.")
+    tuning.add_argument("--pad-before", type=float, default=8.0, help="Lead-in pad (sec) for local audio triggers.")
+    tuning.add_argument("--pad-after", type=float, default=8.0, help="Tail pad (sec) for local audio triggers.")
+    tuning.add_argument("--merge-gap", type=float, default=5.0, help="Merge local triggers within this many seconds.")
     tuning.add_argument("--min-score", type=float, default=2.0, help="Minimum multi-signal score to keep locally.")
     tuning.add_argument(
         "--keep-weak",
         action="store_true",
-        help="Keep local candidates triggered only by comedic_beat or swear_cue.",
+        help="Keep local candidates triggered only by comedic_beat, swear_cue, or rms_spike.",
     )
 
     gem = p.add_argument_group("Gemini Developer API refinement (--gemini-refine)")
@@ -2658,7 +2766,7 @@ def run_pipeline(args: argparse.Namespace) -> list[dict[str, Any]]:
             chunk_groups = group_chunks_into_blocks(
                 chunks,
                 max_gap_sec=args.max_chunk_gap,
-                max_block_minutes=args.block_minutes,
+                max_block_minutes=(1440.0 if not needs_audio_decode else args.block_minutes),
             )
             action_label = "Stitching" if needs_audio_decode else "Indexing SRTs for"
             print(

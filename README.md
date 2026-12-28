@@ -5,13 +5,14 @@ Automated Python/FFmpeg pipeline for Big Brother Australia (2026) live stream ca
 ## Features
 
 * **Mute, ad & filler-cam removal (`--no-mute`):** Strips live production mutes, ad breaks, and filler cameras (`filler_cams/`) out of the video and remaps subtitle timestamps to stay in sync.
-* **GPU transcription:** Uses `faster-whisper` (`large-v3-turbo`) to generate full timestamped `.srt` subtitles.
+* **GPU transcription:** Uses `faster-whisper` (`large-v3-turbo`, default `beam_size=5`) with cast-aware prompt biasing from `voice/`, tight Silero VAD cue splitting, and automatic `IndexError` fallbacks to generate synced `.srt` subtitles.
 * **15-housemate speaker ID:** Ships with pre-built WeSpeaker voiceprints (`voice/`) for the BBAU 26 cast, audited to 100% Leave-One-Out accuracy across 91 solo exemplars.
 * **Housemate filter (`--cut-actor` / `--keep-actor`):** Remove specific housemates or create a highlight reel of only selected housemates with synced `.srt` subtitles.
 * **Overlapping-speech removal (`--cut-overlap`):** Cuts crosstalk where 2+ people speak over each other using CPU ONNX `pyannote/segmentation-3.0`, with a chunk-level chaos ceiling, 4-second minimum solo-island filter, and cue-boundary snapping.
-* **Broadcast episode alignment & unseen exports (`episode_align.py`):** Fuses Faster-Whisper, WeSpeaker, black-frame detection, and 10 Play Red Bee `.srt` cues to skip recaps/post-ad replays, bridge SFX pauses, slot episode-only/Diary Room scenes into real mute gaps, reversibly merge episodes into `segments/` (`--apply-merge` / `--revert`), or subtract aired scenes for unseen-only livestream exports (`--exclude-episodes`).
-* **Highlight discovery & AI refinement (`find_comedy_candidates.py` & `map_studio_moments.py`):** Detects comedy/drama candidates via SRT cues, rolling-median RMS spikes, optional PANNs laughter SED, and Pyannote banter diarization; dumps numbered `[L####]` prompt batches + `line_index.json` for AI Studio (or runs `--gemini-refine` via the Gemini Developer API) and maps picks cleanly across livestream and merged `_epNN_` chunks without wall-clock overlap collisions.
+* **Broadcast episode alignment & unseen exports (`episode_align.py`):** Fuses Faster-Whisper, WeSpeaker, black-frame detection (plus speaker-change splits when black frames are absent), and 10 Play Red Bee `.srt` cues to skip recaps/post-ad replays, reject number/cast-name template collisions, slot episode-only/Diary Room scenes into real mute gaps, reversibly merge episodes into `segments/` in whole-scene or depth-preserving bridged cue-cluster mode (`--apply-merge --merge-mode cue` / `--revert`), or subtract aired scenes for unseen-only livestream exports (`--exclude-episodes`).
+* **6-category highlight discovery & AI refinement (`find_comedy_candidates.py` & `map_studio_moments.py`):** Detects Comedy, Heartfelt, StoryBeat, MaskSlip, Confrontation, and Shocking moments via SRT cues, rolling-median RMS spikes, optional PANNs laughter SED, and Pyannote banter diarization; isolates `EPISODE_ONLY` inserts with `[EP##]` / `[EP##-ONLY]` tags in numbered `[L####]` prompt batches + `line_index.json` for AI Studio (or runs `--gemini-refine` via the Gemini Developer API) and maps picks cleanly across livestream and merged `_epNN_` chunks without wall-clock overlap collisions.
 * **Fast merging & chaptered highlight MKVs (`trimmer.py`, `merge.py` & `highlights.py`):** Merges 1-minute chunks into 60-minute `.mp4` + `.srt` batches in `bb/`, stitches duration-targeted parts (`merge.py`) with mixed-resolution support, or renders single/batched chaptered `.mkv` highlight reels with embedded soft subtitles using hybrid stream-copy + NVIDIA NVENC (`h264_nvenc`).
+* **Post-render duplicate scene audit (`duplicates.py`):** Scans rendered highlight `.srt` + embedded `.mkv`/`.mp4` chapters to flag accidental episode-vs-livestream scene repeats while filtering out number/cast-name mismatches and generic PA templates.
 * **Optional live capture (`stream_parser.py`):** Side script for capturing directly from a YouTube live stream via `yt-dlp`.
 
 > **Note on included data:** `voice/` contains **numerical 256-dim speaker embeddings only** — no broadcast audio (`.wav`/`.mp4`) and no transcript text are included in this repository. `filler_cams/` contains numerical feature arrays only.
@@ -127,10 +128,15 @@ python highlights.py --file unseen_day10.txt --batch-size 60 -o day10_unseen.mkv
 
 ### 3. Merge the episode chronologically into `segments/` (reversible)
 
-Replaces matched livestream spans with broadcast scenes (archiving originals to `replaced_by_ep/<ep>/` and slicing any head/tail remainders) and inserts episode-only/Diary Room scenes into matching mute gaps:
+Replaces matched livestream spans with broadcast scenes (archiving originals to `replaced_by_ep/<ep>/`, slicing any head/tail remainders, and recording `episode_status` in each episode chunk's `.json` sidecar) and inserts episode-only/Diary Room scenes into matching mute gaps:
 
 ```bash
+# Default scene mode (replaces each matched livestream span with the broadcast scene)
+# You can also combine --merge-mode scene --keep-extended 0.35 during --apply-merge to switch only heavily condensed scenes below that coverage ratio to cue-cluster mode
 python episode_align.py --apply-merge ep10_alignment.json
+
+# Cue-cluster mode (keeps un-aired livestream depth > 60s intact while splicing broadcast edits & Diary Rooms in place)
+python episode_align.py --apply-merge ep10_alignment.json --merge-mode cue --merge-cue-gap 60
 ```
 
 Undo cleanly at any time:
@@ -159,6 +165,7 @@ python find_comedy_candidates.py --day 20261104 --srt-only --gemini-mode windows
 ```
 
 * Each dump writes `00_system_prompt.txt`, numbered batch `.txt` files (`[L0001] ...`), and `line_index.json` (exact chunk + sub-second offsets).
+* Merged broadcast clips are tagged `[EP##]` or `[EP##-ONLY]` inline, and standalone `EPISODE_ONLY` inserts get their own `=== BLOCK ... ===` section so AI Studio keeps them separate from surrounding livestream chats.
 * To run local audio triggers instead of `--srt-only`, use `--fast` (CPU RMS + SRT cues) or omit both for PANNs laughter + Pyannote banter (`--hf-token $HF_TOKEN`).
 * To call the Gemini Developer API directly instead of AI Studio, pass `--gemini-refine --gemini-api-key $GEMINI_API_KEY` (use `--spec-format chunk` when merged `_epNN_` chunks are present).
 
@@ -181,8 +188,11 @@ python highlights.py --file day10_moments.txt -o day10_highlights.mkv --dry-run
 # Render a single continuous MKV with soft subs + chapters into bb/
 python highlights.py --file day10_moments.txt -o day10_highlights.mkv
 
-# Or split long exports (e.g. unseen-only days) into 60-clip partNN.mkv files
-python highlights.py --file unseen_day10.txt --batch-size 60 -o day10_unseen.mkv
+# Split combined (1080p livestream + 720p episode) or long exports/unseen-only reels into partNN.mkv files
+python highlights.py --file day10_moments.txt --batch-size 160 --allow-mixed-res -o day10_highlights.mkv
+
+# Optional: audit rendered highlights for cross-chapter duplicate scenes (reads MKV chapters automatically)
+python duplicates.py bb\day10_highlights.srt
 ```
 
 Inline time or chunk ranges are also supported directly:
@@ -242,6 +252,8 @@ Pre-enrolled BBAU 26 cast profiles included in `voice/`:
 | `--overlap-gap FLOAT` | Max gap (seconds) to bridge adjacent overlap bursts (default: `2.5`). |
 | `--overlap-min-solo FLOAT` | Absorb surviving solo spans shorter than `N` seconds to avoid choppy jump cuts (default: `4.0`). |
 | `--overlap-max-chunk-ratio FLOAT` | Archive a whole chunk when actual overlap ratio reaches `R` (default: `0.25`; `0` disables). |
+| `--beam-size N` | Faster-Whisper beam size (default: `5`; set `1` for faster greedy decoding). |
+| `--allow-mixed-res` | Keep mixed-resolution chunks in the same `--merge` batch instead of splitting on resolution changes. |
 
 ### `episode_align.py`
 
@@ -256,9 +268,13 @@ Pre-enrolled BBAU 26 cast profiles included in `voice/`:
 | `--revert EP_ID` | Delete merged `_epNN_*` files and restore all archived livestream chunks from `replaced_by_ep/<ep>/`. |
 | `--exclude-episodes JSON [...]` | Export unseen livestream slices (`-o unseen.txt`) or filter an existing spec (`--filter-moments`). |
 | `--exclude-mode {scene,cue}` | Exclude whole matched scenes (`scene`) or only matched cue spans (`cue`). |
-| `--keep-extended FLOAT` | Preserve livestream scenes where the episode aired less than `FLOAT` of live speech (e.g. `0.15`). |
+| `--beam-size N` | Faster-Whisper beam size for episode sidecar transcription (default: `5`). |
+| `--merge-mode {scene,cue}` | Replace whole matched livestream spans (`scene`) or only dense cue sub-clusters (`cue`) to preserve un-aired livestream gaps. |
+| `--merge-cue-gap FLOAT` | Minimum un-aired livestream gap (seconds) to preserve intact in `--merge-mode cue` (default: `60.0`). |
+| `--merge-cue-pad FLOAT` | Padding (seconds) around each replaced cue sub-cluster in `--merge-mode cue` (default: `3.0`). |
+| `--keep-extended FLOAT` | In `--exclude-episodes`, keep livestream scenes where the episode aired `< FLOAT` of live speech (e.g. `0.15`); in `--apply-merge`, auto-switch those scenes to cue-cluster mode. |
 
-### `find_comedy_candidates.py`, `map_studio_moments.py`, `highlights.py` & `merge.py`
+### `find_comedy_candidates.py`, `map_studio_moments.py`, `highlights.py`, `merge.py` & `duplicates.py`
 
 | Script / Flag | Description |
 | --- | --- |
@@ -270,6 +286,7 @@ Pre-enrolled BBAU 26 cast profiles included in `voice/`:
 | `map_studio_moments.py FILE --dump-dir DIR` | Map `[L####]-[L####]`, JSON, or `HH:MM:SS` picks to `highlights.py` chunk slices (`--pad-before`, `--pad-after`, `--neighbor-margin`, `--keep-input-order`). |
 | `highlights.py --file SPEC` / `--merge SPEC [...]` | Render chaptered `.mkv` + `.srt` into `bb/` (`--dry-run`, `--batch-size N`, `--allow-mixed-res`, `--burned`, `-o NAME`). |
 | `merge.py -o/--out-dir DIR --target-min N` | Merge pending processed chunks into duration-capped parts (`--dry-run`, `--include-burned`, `--strict-res`; default: `240` min in `bb/`). |
+| `duplicates.py FILE.srt` | Audit rendered highlight `.srt` + `.mkv`/`.mp4` chapters for duplicated scenes (`--video`, `--chapters`, `-t`, `--min-cluster`, `--csv`). |
 
 ## Testing
 

@@ -287,8 +287,16 @@ def has_cast_name_conflict(norm_a: str, norm_b: str, cast_names: set[str]) -> bo
 
 
 def load_chapters_from_video(video_path: Path) -> list[Chapter]:
+    ffprobe_bin = "ffprobe"
+    try:
+        from media_utils import FFMPEG_INGEST_BIN
+        cand = Path(FFMPEG_INGEST_BIN).with_name("ffprobe.exe" if Path(FFMPEG_INGEST_BIN).suffix.lower() == ".exe" else "ffprobe")
+        if cand.exists():
+            ffprobe_bin = str(cand)
+    except Exception:
+        pass
     cmd = [
-        "ffprobe",
+        ffprobe_bin,
         "-v",
         "quiet",
         "-print_format",

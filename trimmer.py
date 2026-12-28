@@ -4302,8 +4302,10 @@ def process_pending_chunks_once():
     last_chunk = chunks[-1]
     try:
         last_st = last_chunk.stat()
-        settle_sec = 0.0 if producers_done_event.is_set() else float(pipeline_flags.chunk_settle_sec)
-        if (now_ts - last_st.st_mtime) >= settle_sec and last_st.st_size > 0:
+        ready_to_drain = producers_done_event.is_set() or (
+            (now_ts - last_st.st_mtime) >= float(pipeline_flags.chunk_settle_sec)
+        )
+        if ready_to_drain and last_st.st_size > 0:
             candidate_chunks.append(last_chunk)
     except FileNotFoundError:
         pass

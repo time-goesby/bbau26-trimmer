@@ -311,8 +311,10 @@ def load_batch_lines_fallback(
 
 def _clean_inline_title(raw_title: str) -> str:
     t = raw_title.strip()
-    t = re.sub(r"^(?:[-*•]+|\d+[.)])\s*", "", t)
-    t = t.replace("**", "").strip(" -–—:|")
+    t = re.sub(r"^(?:[-*•]+|\d+[a-z]?[.)])\s*", "", t, flags=re.IGNORECASE)
+    t = t.replace("**", "")
+    t = re.sub(r"(?<!\w)\*([^*\n]+?)\*(?!\w)", r"\1", t)
+    t = t.strip(" -–—:|*")
     return t.strip()
 
 
