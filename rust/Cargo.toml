@@ -1,0 +1,18 @@
+[workspace]
+members = [
+    "crates/text-match",
+    "crates/duplicates",
+    "crates/episode-align",
+    "crates/overlap-detector",
+    "crates/map-studio-moments",
+    "crates/find-comedy-candidates",
+    "crates/speaker-id",
+    "crates/media-core",
+    "crates/trimmer",
+    "crates/highlights",
+	"crates/stream-parser",
+]
+resolver = "2"
+
+[patch.crates-io]
+whisper-rs-sys = { path = "vendor/whisper-rs-sys" }

@@ -31,6 +31,7 @@ voice/**/*.wav
 .DS_Store
 Thumbs.db
 
+dist/
 dump_*/
 *_sidecar.json
 *_alignment.json
@@ -48,4 +49,7 @@ voice/models/
 *.pt
 *.pth
 *.onnx
-
+models/*.bin
+models/*.onnx
+*.exe
+*.dll

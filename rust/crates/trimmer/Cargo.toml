@@ -1,0 +1,26 @@
+[package]
+name = "trimmer"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+default = ["whisper-vulkan"]
+whisper-vulkan = ["whisper-rs/vulkan"]
+whisper-cuda = ["whisper-rs/cuda"]
+whisper-all-gpu = ["whisper-rs/vulkan", "whisper-rs/cuda"]
+
+[dependencies]
+anyhow = "1"
+chrono = "0.4"
+clap = { version = "4", features = ["derive"] }
+media-core = { path = "../media-core", features = ["ort"] }
+overlap-detector = { path = "../overlap-detector" }
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+speaker-id = { path = "../speaker-id" }
+ort = "2.0.0-rc.15"
+whisper-rs = "0.16.0"
+
+[dev-dependencies]
+tempfile = "3"
