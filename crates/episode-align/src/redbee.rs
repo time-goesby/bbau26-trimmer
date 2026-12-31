@@ -214,6 +214,27 @@ pub fn parse_redbee_srt(srt_path: &Path) -> Result<Vec<EpisodeCue>> {
     if cues.is_empty() {
         return Ok(cues);
     }
+	
+	// 0. Propagate announcer/narrator tag across immediate Red Bee continuation cues
+    for i in 1..cues.len() {
+        if cues[i - 1].is_narrator
+            && cues[i].redbee_speaker.is_none()
+            && !cues[i].is_sdh_only
+            && (cues[i].start - cues[i - 1].end) <= 1.5
+        {
+            let t = cues[i].text.trim();
+            let low = t.to_lowercase();
+            let continues = t.starts_with("..")
+                || t.chars().next().is_some_and(char::is_lowercase)
+                || low.starts_with("however,")
+                || low.starts_with("in the ")
+                || low.starts_with("that ")
+                || low.starts_with("with ");
+            if continues {
+                cues[i].is_narrator = true;
+            }
+        }
+    }
 
     // 1. Opening recap / "Tonight..." teaser wrapper
     let mut recap_seen = false;

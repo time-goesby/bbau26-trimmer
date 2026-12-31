@@ -537,6 +537,7 @@ enum MutedOutcome {
         cues: Vec<TranscriptCue>,
         srt_lines: Vec<String>,
         event: Option<Value>,
+        kept_segments: Vec<(f64, f64)>,
     },
 }
 
@@ -1112,7 +1113,7 @@ impl TrimmerEngine {
             return archive_and_return(&full_reason);
         }
 
-        let event = if !cut_spans.is_empty() {
+        let (event, saved_kept) = if !cut_spans.is_empty() {
             let ad_dur = round1(ctx.ad_cuts.iter().map(|x| x.2).sum());
             let extra_dur = round1(ctx.actor_cuts.iter().map(|x| x.2).sum());
             let overlap_dur = round1(ctx.overlap_cuts.iter().map(|x| x.2).sum());
@@ -1193,14 +1194,14 @@ impl TrimmerEngine {
                 );
                 let ev = self.record_state_event("LIVE_HOUSE", &msg, true);
                 println!("[Processor] {msg}");
-                Some(ev)
+                (Some(ev), kept_segments)
             } else {
                 let _ = fs::remove_file(&trimmed_tmp);
                 if has_ads || has_extra || has_overlap {
                     return archive_and_return(ctx.reason_label);
                 }
                 kept_total = ctx.total_dur;
-                None
+                (None, Vec::new())
             }
         } else {
             let msg = format!(
@@ -1209,7 +1210,7 @@ impl TrimmerEngine {
             );
             let ev = self.record_state_event("LIVE_HOUSE", &msg, false);
             println!("[Processor] {msg}");
-            Some(ev)
+            (Some(ev), Vec::new())
         };
 
         let (cues, srt_lines) =
@@ -1218,6 +1219,7 @@ impl TrimmerEngine {
             cues,
             srt_lines,
             event,
+            kept_segments: saved_kept,
         })
     }
 
@@ -1377,6 +1379,7 @@ impl TrimmerEngine {
         let mut non_ad_transcripts = chunk_transcripts.clone();
         let mut final_cues = Vec::new();
         let mut final_srt = Vec::new();
+        let mut final_kept_segments: Vec<(f64, f64)> = Vec::new();
         let mut skip_trim_steps = false;
         let mut tail_session_centroids = HashMap::new();
         let mut tail_spk: (Option<String>, Option<String>) = (None, None);
@@ -1428,9 +1431,11 @@ impl TrimmerEngine {
                     cues,
                     srt_lines,
                     event,
+                    kept_segments,
                 } => {
                     final_cues = cues;
                     final_srt = srt_lines;
+                    final_kept_segments = kept_segments;
                     non_ad_transcripts = final_cues.clone();
                     event_item = event;
                     skip_trim_steps = true;
@@ -1526,9 +1531,11 @@ impl TrimmerEngine {
                         cues,
                         srt_lines,
                         event,
+                        kept_segments,
                     } => {
                         final_cues = cues;
                         final_srt = srt_lines;
+                        final_kept_segments = kept_segments;
                         non_ad_transcripts = final_cues.clone();
                         event_item = event;
                         skip_trim_steps = true;
@@ -1571,9 +1578,11 @@ impl TrimmerEngine {
                             cues,
                             srt_lines,
                             event,
+                            kept_segments,
                         } => {
                             final_cues = cues;
                             final_srt = srt_lines;
+                            final_kept_segments = kept_segments;
                             non_ad_transcripts = final_cues.clone();
                             event_item = event;
                             skip_trim_steps = true;
@@ -1795,7 +1804,7 @@ impl TrimmerEngine {
             cut_intervals.extend_from_slice(&overlap_cut_intervals);
 
             let mut should_trim_mute = false;
-			let mut precomputed_filler: Option<FillerProbeResult> = None;
+            let mut precomputed_filler: Option<FillerProbeResult> = None;
             let mut trim_reason = String::new();
             let mut filler_cuts = Vec::new();
 
@@ -1982,9 +1991,11 @@ impl TrimmerEngine {
                             cues,
                             srt_lines,
                             event,
+                            kept_segments,
                         } => {
                             final_cues = cues;
                             final_srt = srt_lines;
+                            final_kept_segments = kept_segments;
                             non_ad_transcripts = final_cues.clone();
                             event_item = event;
                         }
@@ -2124,6 +2135,7 @@ impl TrimmerEngine {
 
                     final_cues = remapped;
                     final_srt = remapped_srt;
+                    final_kept_segments = kept_segments;
                 }
             }
         }
@@ -2181,6 +2193,9 @@ impl TrimmerEngine {
             "stats": stats_snapshot,
             "transcripts": final_cues,
         });
+        if !final_kept_segments.is_empty() {
+            meta["kept_segments"] = json!(final_kept_segments);
+        }
         if let Some(ev) = event_item {
             meta["new_event"] = ev;
         }

@@ -15,7 +15,7 @@ use crate::unseen::{
 use crate::{
     AlignedScene, AlignmentPlan, EpisodeSidecar, clean_abs_path, diff_secs, fmt_hms, parse_iso_dt,
     parse_srt_file, probe_duration_safe, resolve_ffmpeg_bin, resolve_ffmpeg_ingest_bin, round2,
-    round3, td_secs,
+    round3, td_secs, load_chunk_kept_segments, trimmed_to_orig_sec, wall_span_to_trimmed_spans,
 };
 
 const NVENC_PROFILE: &str = "high";
@@ -651,6 +651,10 @@ pub fn apply_merge_with_ops(
         .iter()
         .map(|c| (c.name.clone(), c.clone()))
         .collect();
+    let kept_lookup: HashMap<String, Vec<(f64, f64)>> = live_chunks
+        .iter()
+        .map(|c| (c.name.clone(), load_chunk_kept_segments(&c.path)))
+        .collect();
     let mut planned_ep_exports: Vec<PlannedExport> = Vec::new();
     let use_exclusive = cfg.exclusive_cues || alignment.exclusive_cues;
 
@@ -709,16 +713,20 @@ pub fn apply_merge_with_ops(
             if !is_prod_mute_chunk(&ch.path) {
                 continue;
             }
+            let kept = kept_lookup.get(&ch.name).map(Vec::as_slice).unwrap_or(&[]);
             let mut ov_spans: Vec<(f64, f64)> = Vec::new();
             for exp in &planned_ep_exports {
                 let exp_end = exp.insert_dt + td_secs((exp.ep_end_sec - exp.ep_start_sec).max(0.0));
-                let ov_s = exp.insert_dt.max(ch.start_dt);
-                let ov_e = exp_end.min(ch.end_dt);
-                if diff_secs(ov_e, ov_s) >= 0.5 {
-                    ov_spans.push((
-                        diff_secs(ov_s, ch.start_dt).max(0.0),
-                        diff_secs(ov_e, ch.start_dt).min(ch.duration_sec),
-                    ));
+                for (ts, te) in wall_span_to_trimmed_spans(
+                    exp.insert_dt,
+                    exp_end,
+                    ch.start_dt,
+                    ch.duration_sec,
+                    kept,
+                ) {
+                    if (te - ts) >= 0.5 {
+                        ov_spans.push((ts, te));
+                    }
                 }
             }
             let covered: f64 = merge_intervals(&ov_spans, 1.0)
@@ -766,15 +774,20 @@ pub fn apply_merge_with_ops(
                     }
                     for (ls, le) in cp.live_spans {
                         for ch in &live_chunks {
-                            let ov_s = ls.max(ch.start_dt);
-                            let ov_e = le.min(ch.end_dt);
-                            if diff_secs(ov_e, ov_s) >= 0.5 {
-                                let rel_s = diff_secs(ov_s, ch.start_dt).max(0.0);
-                                let rel_e = diff_secs(ov_e, ch.start_dt).min(ch.duration_sec);
-                                replaced_by_chunk
-                                    .entry(ch.name.clone())
-                                    .or_default()
-                                    .push((rel_s, rel_e));
+                            let kept = kept_lookup.get(&ch.name).map(Vec::as_slice).unwrap_or(&[]);
+                            for (rel_s, rel_e) in wall_span_to_trimmed_spans(
+                                ls,
+                                le,
+                                ch.start_dt,
+                                ch.duration_sec,
+                                kept,
+                            ) {
+                                if (rel_e - rel_s) >= 0.5 {
+                                    replaced_by_chunk
+                                        .entry(ch.name.clone())
+                                        .or_default()
+                                        .push((rel_s, rel_e));
+                                }
                             }
                         }
                     }
@@ -794,15 +807,20 @@ pub fn apply_merge_with_ops(
                 let ls = parse_iso_dt(&m.live_start_iso)?;
                 let le = parse_iso_dt(&m.live_end_iso)?;
                 for ch in &live_chunks {
-                    let ov_s = ls.max(ch.start_dt);
-                    let ov_e = le.min(ch.end_dt);
-                    if diff_secs(ov_e, ov_s) >= 0.5 {
-                        let rel_s = diff_secs(ov_s, ch.start_dt).max(0.0);
-                        let rel_e = diff_secs(ov_e, ch.start_dt).min(ch.duration_sec);
-                        replaced_by_chunk
-                            .entry(ch.name.clone())
-                            .or_default()
-                            .push((rel_s, rel_e));
+                    let kept = kept_lookup.get(&ch.name).map(Vec::as_slice).unwrap_or(&[]);
+                    for (rel_s, rel_e) in wall_span_to_trimmed_spans(
+                        ls,
+                        le,
+                        ch.start_dt,
+                        ch.duration_sec,
+                        kept,
+                    ) {
+                        if (rel_e - rel_s) >= 0.5 {
+                            replaced_by_chunk
+                                .entry(ch.name.clone())
+                                .or_default()
+                                .push((rel_s, rel_e));
+                        }
                     }
                 }
             }
@@ -880,8 +898,9 @@ pub fn apply_merge_with_ops(
                 });
             }
 
+            let kept = kept_lookup.get(&ch.name).map(Vec::as_slice).unwrap_or(&[]);
             for (k_idx, (ks, ke)) in keep_spans.into_iter().enumerate() {
-                let adj_dt = ch.start_dt + td_secs(ks);
+                let adj_dt = ch.start_dt + td_secs(trimmed_to_orig_sec(ks, kept, false));
                 let tag = if ks <= 0.1 {
                     "head".to_string()
                 } else if ke >= ch.duration_sec - 0.1 {

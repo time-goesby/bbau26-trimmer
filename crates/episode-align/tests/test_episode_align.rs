@@ -1340,3 +1340,286 @@ fn test_24_prod_mute_gaps_full_day_topic_anchor_and_exclusive_cues() {
     assert!(!seg_dir.join(&dr_span.target_chunk_name).exists());
     assert!(!seg_dir.join(&rel_span.target_chunk_name).exists());
 }
+
+#[test]
+fn test_25_kept_segments_restore_exact_wall_clock_and_trimmed_mapping() {
+    let td = TempDir::new().unwrap();
+    let seg_dir = td.path().join("segments");
+    let ad_trim_dir = seg_dir.join("ad_trim");
+    let trim_dir = seg_dir.join("trim");
+    fs::create_dir_all(&ad_trim_dir).unwrap();
+    fs::create_dir_all(&trim_dir).unwrap();
+
+    // 1. Muted chunk at 08:22:05 with 18.5s opening ad cut -> kept [18.5, 58.3] (39.8s)
+    let c_mute_ad = seg_dir.join("chunk_20261105_082205.mp4");
+    let c_mute_next = seg_dir.join("chunk_20261105_082303.mp4");
+    fs::write(&c_mute_ad, b"trimmed-mute").unwrap();
+    fs::write(&c_mute_next, b"full-mute").unwrap();
+    write_srt(&c_mute_ad.with_extension("srt"), &[(0.0, 3.0, "[PRODUCTION MUTE]")]);
+    write_srt(&c_mute_next.with_extension("srt"), &[(0.0, 3.0, "[PRODUCTION MUTE]")]);
+    fs::write(
+        ad_trim_dir.join("chunk_20261105_082205.json"),
+        r#"{"chunk":"chunk_20261105_082205.mp4","kept_segments":[[18.5, 58.3]]}"#,
+    )
+    .unwrap();
+
+    // 2. Spoken chunk at 08:52:05 with middle cut [15.0, 30.0] -> kept [0, 15] + [30, 58.3] (43.3s)
+    let c_spoken = seg_dir.join("chunk_20261105_085205.mp4");
+    fs::write(&c_spoken, b"trimmed-spoken").unwrap();
+    write_srt(
+        &c_spoken.with_extension("srt"),
+        &[
+            (5.0, 10.0, "[Heath] Before the middle ad break"),
+            (18.0, 22.0, "[Ryan] After the middle ad break"),
+        ],
+    );
+    fs::write(
+        trim_dir.join("chunk_20261105_085205.json"),
+        r#"{"chunk":"chunk_20261105_085205.mp4","kept_segments":[[0.0, 15.0], [30.0, 58.3]]}"#,
+    )
+    .unwrap();
+
+    let live_chunks = episode_align::unseen::collect_livestream_chunks_with_probe(
+        &seg_dir,
+        None,
+        None,
+        None,
+        false,
+        &|p| {
+            let n = p.file_name().unwrap().to_str().unwrap();
+            if n.contains("082205") {
+                39.8
+            } else if n.contains("085205") {
+                43.3
+            } else {
+                58.0
+            }
+        },
+    );
+
+    // 08:22:05 (kept 18.5..58.3 -> 08:22:23.5..08:23:03.3) must merge cleanly with 08:23:03
+    let gaps = episode_align::unseen::collect_mute_gaps(
+        &live_chunks,
+        &seg_dir.join("mute"),
+        None,
+        None,
+        45.0,
+    );
+    let prod_gaps: Vec<_> = gaps.iter().filter(|g| g.source == "prod_mute").collect();
+    assert_eq!(prod_gaps.len(), 1);
+    assert_eq!(prod_gaps[0].start_dt, dt(2026, 11, 5, 8, 22, 23) + td_secs(0.5));
+    assert_eq!(prod_gaps[0].end_dt, dt(2026, 11, 5, 8, 24, 1));
+
+    // Spoken cues at trimmed 5..10s and 18..22s must map to original 5..10s and 33..37s
+    let cues = episode_align::align::load_livestream_cues(&live_chunks);
+    let spoken_cues: Vec<_> = cues
+        .iter()
+        .filter(|c| c.chunk_name == "chunk_20261105_085205.mp4")
+        .collect();
+    assert_eq!(spoken_cues.len(), 2);
+    assert_eq!(spoken_cues[0].wall_dt, dt(2026, 11, 5, 8, 52, 10));
+    assert_eq!(spoken_cues[1].wall_dt, dt(2026, 11, 5, 8, 52, 38));
+    assert_eq!(spoken_cues[1].end_dt, dt(2026, 11, 5, 8, 52, 42));
+
+    // Inverse mapping across the middle cut: [08:52:15, 08:52:40] = orig [10, 35] -> trimmed [10, 20]
+    let kept = episode_align::load_chunk_kept_segments(&c_spoken);
+    let spans_across = episode_align::wall_span_to_trimmed_spans(
+        dt(2026, 11, 5, 8, 52, 15),
+        dt(2026, 11, 5, 8, 52, 40),
+        dt(2026, 11, 5, 8, 52, 5),
+        43.3,
+        &kept,
+    );
+    assert_eq!(spans_across, vec![(10.0, 20.0)]);
+
+    // Starting inside the middle cut: [08:52:20, 08:52:45] = orig [15, 40] -> trimmed [15, 25]
+    let spans_after = episode_align::wall_span_to_trimmed_spans(
+        dt(2026, 11, 5, 8, 52, 20),
+        dt(2026, 11, 5, 8, 52, 45),
+        dt(2026, 11, 5, 8, 52, 5),
+        43.3,
+        &kept,
+    );
+    assert_eq!(spans_after, vec![(15.0, 25.0)]);
+}
+
+#[test]
+fn test_26_boilerplate_anchor_its_big_brother() {
+    assert!(is_boilerplate_anchor("it's big brother"));
+    assert!(is_boilerplate_anchor("It's Big Brother"));
+    assert!(is_boilerplate_anchor("its big brother"));
+    assert!(!is_boilerplate_anchor("it's big brother asking about the groceries"));
+}
+
+#[test]
+fn test_27_redbee_narrator_continuation_propagation() {
+    let tmp = TempDir::new().unwrap();
+    let srt = write_srt(
+        &tmp.path().join("ep11_narr.srt"),
+        &[
+            (10.0, 12.0, "NARRATOR: Earlier today in the kitchen"),
+            // gap 0.5s <= 1.5s, each continuation prefix
+            (12.5, 14.0, "..the housemates argued."),
+            (14.4, 16.0, "and nobody backed down."),
+            (16.5, 18.0, "However, things soon calmed down."),
+            (18.5, 20.0, "In the backyard later"),
+            (20.5, 22.0, "That changed everything."),
+            (22.5, 24.0, "With dinner on the line."),
+            // negative: gap 1.6s > 1.5s breaks propagation
+            (25.6, 27.5, "however, this cue follows a long pause."),
+            // negative: explicit speaker label must not inherit narrator
+            (28.0, 30.0, "NARRATOR: Back to the lounge"),
+            (30.4, 32.0, "EBONY: ..still speaking here."),
+        ],
+    );
+    let cues = parse_redbee_srt(&srt).unwrap();
+    assert_eq!(cues.len(), 10);
+    for idx in 0..=6 {
+        assert!(cues[idx].is_narrator, "expected cue {idx} ({:?}) to be narrator", cues[idx].text);
+    }
+    assert!(!cues[7].is_narrator, "gap > 1.5s must not propagate is_narrator");
+    assert!(cues[8].is_narrator);
+    assert!(!cues[9].is_narrator, "explicit redbee_speaker must not inherit is_narrator");
+}
+
+#[test]
+fn test_28_weak_three_cue_wide_gap_rejection_vs_high_conf_keep() {
+    let base = dt(2026, 11, 5, 14, 0, 0);
+    let live = make_live_cues(
+        base,
+        &[
+            (0.0, 5.0, "we should hide the golden teapot behind the toaster", Some("Anita")),
+            (325.0, 330.0, "nobody ever checks the rusty laundry basket outside", Some("Anita")),
+            (332.0, 337.0, "if the timer buzzes we sprint straight inside", Some("Anita")),
+        ],
+    );
+    let cfg = AlignConfig {
+        min_cue_score: 72.0,
+        min_match_cues: 3,
+        ..Default::default()
+    };
+
+    let scene = EpisodeScene {
+        scene_id: 1,
+        start_sec: 100.0,
+        end_sec: 130.0,
+        kind: "HOUSE_SCENE".to_string(),
+        cue_indices: vec![0, 1, 2],
+        speech_sec: 15.0,
+        speakers: vec!["Anita".to_string()],
+        ..Default::default()
+    };
+
+    let strong_cues = vec![
+        ep_cue(0, 100.0, 105.0, "we should hide the golden teapot behind the toaster", Some("Anita"), false),
+        ep_cue(1, 110.0, 115.0, "nobody ever checks the rusty laundry basket outside", Some("Anita"), false),
+        ep_cue(2, 120.0, 125.0, "if the timer buzzes we sprint straight inside", Some("Anita"), false),
+    ];
+    let strong_map: HashMap<usize, &EpisodeCue> = strong_cues.iter().map(|c| (c.idx, c)).collect();
+    let strong_idx = LiveIndex::build(live.clone(), Some(&strong_map));
+    assert!(
+        match_scene_to_livestream(&scene, &strong_map, &strong_idx, &cfg).is_some(),
+        "high-confidence (>=90%) 3-cue wide-gap match should survive"
+    );
+
+    let weak_cues = vec![
+        ep_cue(0, 100.0, 105.0, "we should hide the golden teapot behind the toaster", Some("Anita"), false),
+        ep_cue(1, 110.0, 115.0, "nobody checked that rusty laundry basket today mate", Some("Anita"), false),
+        ep_cue(2, 120.0, 125.0, "when that timer rings we walk back inside", Some("Anita"), false),
+    ];
+    let weak_map: HashMap<usize, &EpisodeCue> = weak_cues.iter().map(|c| (c.idx, c)).collect();
+    let weak_idx = LiveIndex::build(live, Some(&weak_map));
+    assert!(
+        match_scene_to_livestream(&scene, &weak_map, &weak_idx, &cfg).is_none(),
+        "<=3-cue match with max_internal_gap > 300s and avg score < 90 must be rejected"
+    );
+}
+
+#[test]
+fn test_29_exclusive_cues_ep_only_trim_edges() {
+    let td = TempDir::new().unwrap();
+    let seg_dir = td.path().join("segments");
+    fs::create_dir_all(&seg_dir).unwrap();
+
+    let base = dt(2026, 11, 5, 16, 0, 0);
+    let chunk_path = seg_dir.join("chunk_20261105_160000.mp4");
+    fs::write(&chunk_path, b"orig-live").unwrap();
+    write_srt(
+        &chunk_path.with_extension("srt"),
+        &[(5.0, 10.0, "[Matty] Unrelated kitchen chatter about boiling pasta water")],
+    );
+    let live_chunks = vec![LiveChunkInfo {
+        name: "chunk_20261105_160000.mp4".to_string(),
+        path: chunk_path,
+        start_dt: base,
+        end_dt: base + td_secs(60.0),
+        duration_sec: 60.0,
+    }];
+    let mut mute_gaps = vec![MuteGap {
+        start_dt: base + td_secs(65.0),
+        end_dt: base + td_secs(160.0),
+        duration_sec: 95.0,
+        source: "prod_mute".to_string(),
+        claimed: false,
+        cursor_dt: None,
+    }];
+
+    let mut ep_cues = vec![
+        ep_cue(0, 10.0, 13.0, "Meanwhile inside the Diary Room", None, false),
+        ep_cue(1, 13.5, 15.0, "It's Big Brother", None, true),
+        ep_cue(
+            2,
+            15.5,
+            22.0,
+            "I honestly felt relieved after hiding the secret envelope behind the couch.",
+            Some("Heath"),
+            false,
+        ),
+        ep_cue(3, 22.5, 25.0, "Well done, housemates", None, true),
+    ];
+    ep_cues[0].is_narrator = true;
+
+    let sidecar = EpisodeSidecar {
+        schema_version: 1,
+        episode_id: "ep11".to_string(),
+        duration_sec: 120.0,
+        cues: ep_cues,
+        scenes: vec![EpisodeScene {
+            scene_id: 1,
+            start_sec: 10.0,
+            end_sec: 25.0,
+            kind: "DIARY_ROOM".to_string(),
+            cue_indices: vec![0, 1, 2, 3],
+            speech_sec: 15.0,
+            speakers: vec!["Heath".to_string()],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let cfg = AlignConfig {
+        exclusive_cues: true,
+        exclusive_match_score: 76.0,
+        min_exclusive_sec: 5.0,
+        ..Default::default()
+    };
+
+    let plan = align_episode_to_livestream(&sidecar, &live_chunks, &mut mute_gaps, &cfg);
+    assert_eq!(plan.scenes.len(), 1);
+    assert_eq!(plan.scenes[0].status, "EPISODE_ONLY");
+    assert_eq!(
+        plan.scenes[0].exclusive_spans.len(),
+        1,
+        "EPISODE_ONLY fast-path must emit exactly 1 trimmed span"
+    );
+    let span = &plan.scenes[0].exclusive_spans[0];
+    assert!(
+        span.ep_start_sec > 13.0,
+        "leading narrator + 'It's Big Brother' PA must be trimmed (got {})",
+        span.ep_start_sec
+    );
+    assert!(
+        span.ep_end_sec < 22.5,
+        "trailing 'Well done, housemates' PA must be trimmed (got {})",
+        span.ep_end_sec
+    );
+}

@@ -53,3 +53,5 @@ models/*.bin
 models/*.onnx
 *.exe
 *.dll
+models/
+**/voiceprint.npy

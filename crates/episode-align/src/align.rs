@@ -14,7 +14,7 @@ use crate::{
     STOP_AFFINITY_WORDS, STOP_SHINGLE_WORDS, SceneMatch, boilerplate_prefix_re, diff_secs,
     fmt_hms, fmt_iso_ms, is_boilerplate_anchor, parse_iso_dt, parse_srt_file, round1, round2,
     round3, strip_boilerplate_prefix, td_secs, tokenize, weak_hint_boilerplate_re,
-    welcome_back_re,
+    welcome_back_re, load_chunk_kept_segments, trimmed_to_orig_sec,
 };
 
 #[derive(Debug, Clone)]
@@ -188,6 +188,7 @@ pub fn load_livestream_cues(live_chunks: &[LiveChunkInfo]) -> Vec<LiveCue> {
         let Ok(raw_cues) = parse_srt_file(&srt_p) else {
             continue;
         };
+        let kept_segments = load_chunk_kept_segments(&ch.path);
         for (cs, ce, raw_txt) in raw_cues {
             let mut txt = raw_txt.split_whitespace().collect::<Vec<_>>().join(" ");
             if txt.is_empty() {
@@ -205,6 +206,8 @@ pub fn load_livestream_cues(live_chunks: &[LiveChunkInfo]) -> Vec<LiveCue> {
             }
             let c_start = cs.max(0.0);
             let c_end = ce.max(c_start + 0.1).min(ch.duration_sec);
+            let orig_start = trimmed_to_orig_sec(c_start, &kept_segments, false);
+            let orig_end = trimmed_to_orig_sec(c_end, &kept_segments, true).max(orig_start + 0.1);
             let idx = live_cues.len();
             live_cues.push(LiveCue {
                 idx,
@@ -212,8 +215,8 @@ pub fn load_livestream_cues(live_chunks: &[LiveChunkInfo]) -> Vec<LiveCue> {
                 chunk_path: ch.path.display().to_string(),
                 chunk_start: round2(c_start),
                 chunk_end: round2(c_end),
-                wall_dt: ch.start_dt + td_secs(c_start),
-                end_dt: ch.start_dt + td_secs(c_end),
+                wall_dt: ch.start_dt + td_secs(orig_start),
+                end_dt: ch.start_dt + td_secs(orig_end),
                 speaker: spk,
                 text: txt,
                 norm_text: norm,
@@ -807,6 +810,12 @@ pub fn match_scene_to_livestream(
         })
         .sum();
     if max_hit_score < 84.0 && max_internal_gap > 180.0 {
+        return None;
+    }
+	//Reject weak 3-cue wide-gap matches
+	let avg_conf_check =
+        best_cluster.iter().map(|h| h.score).sum::<f64>() / best_cluster.len().max(1) as f64;
+    if best_cluster.len() <= 3 && max_internal_gap > 300.0 && avg_conf_check < 90.0 {
         return None;
     }
     if matched_live_sec < 3.0 && diff_secs(live_end_dt, live_start_dt) > 120.0 {
@@ -1572,11 +1581,81 @@ fn find_full_day_topic_anchor(
     Some((best_start, best_end))
 }
 
+fn pa_game_call_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)\b(?:this is big brother|all housemates|on the sound of the klaxon|three[,\s]+two[,\s]+one|3[,\s]+2[,\s]+1|the game will begin|it(?:'s| is) time for the (?:first|next|final) game|move on to the final|team (?:green|orange)|(?:green|orange) team|you must (?:shake|pop|place)|once your balloon|vibrating platform|onion rings?|ping[- ]pong|one housemate to go|well done,?\s*housemates|vip screening|coming to cinemas|is out\.?$|wins\.?$|has collected|collected (?:one|two|three|four|five)|take your positions|leave all refreshments|make your way to the|congratulations,\s*housemates|pickers'? friday night games|free to roam the house)\b",
+        )
+        .unwrap()
+    })
+}
+
+fn unambiguous_pa_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)\b(?:on the sound of the klaxon|the game will begin|it(?:'s| is) time for the (?:first|next|final) game|move on to the final round|vibrating platform|toss onion rings|ping[- ]pong ball|one housemate to go|well done,?\s*housemates|vip screening|coming to cinemas|(?:green|orange) team wins|matty is out|^is out\.?$)\b",
+        )
+        .unwrap()
+    })
+}
+
+fn edge_shout_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)^(?:go(?:[,\s]+go)*|go on(?:[,\s]+guys)?(?:[,\s]+come on)?|come on|keep going(?:[,\s]+keep going)*|let'?s go(?:[,\s]+\w+)*|go[,\s]+\w+[,\s]+let'?s (?:get|go)(?: it)?|(?:you|we|they'?ve?)? ?got (?:it|this)(?:[,\s]+\w+(?: and \w+)?)?|all ?right[,\s]*(?:go(?: get it)?|ready|let'?s get lost in)|drop it|where is it|it'?s on his cheek(?:[,\s]+is it)?|bring it back around|yeah+|yes+|oh+|ow+|ah+|wo+h?o*|hey+|yay+|cheers+|thanks?(?: guys)?|sorry|wrong one|i'?m out(?:[,\s]+i'?m out)*|green machine(?:[,\s]+green machine)*|hoorah(?:[,\s]+hoorah)*|lo(?:[,\s]+lo)*|low(?:[,\s]+low)*|slow|ready|no way|oh[,\s]+my god|oh[,\s]+man|oh[,\s]+no|okay[,\s]+big brother|big brother|cheeky chops|did that|intruder|lifton|charity(?:[,\s]+matty)*|matty(?:[,\s]+charity)*|maddy|pheobe|phoebe|tahlia|heath|ebony|anita|austin|ryan|marshy|kyrah)[\s!.,?]*$",
+        )
+        .unwrap()
+    })
+}
+
+fn is_narrator_like_cue(c: &EpisodeCue, prev: Option<&EpisodeCue>) -> bool {
+    if c.is_narrator {
+        return true;
+    }
+    if let Some(p) = prev
+        && p.is_narrator
+        && (c.start - p.end) <= 2.0
+        && (c.speaker.is_none() || c.speaker.as_deref() == Some("Big Brother"))
+    {
+        return true;
+    }
+    let low = c.text.trim().to_lowercase();
+    low.starts_with("in the living room,")
+        || low.starts_with("after a heated discussion")
+        || low.starts_with("to prevent future ")
+        || low.starts_with("since their argument")
+        || low.starts_with("however, some housemates")
+        || low.starts_with("however, ebony, as head housemate")
+}
+
+fn is_pa_announcement_cue(c: &EpisodeCue) -> bool {
+    let t = c.text.trim();
+    unambiguous_pa_re().is_match(t)
+        || ((c.is_big_brother || c.speaker.as_deref() == Some("Big Brother"))
+            && pa_game_call_re().is_match(t))
+}
+
+fn is_edge_shout_or_filler(c: &EpisodeCue, prev: Option<&EpisodeCue>) -> bool {
+    if is_narrator_like_cue(c, prev) || is_pa_announcement_cue(c) {
+        return true;
+    }
+    let t = c.text.trim();
+    if edge_shout_re().is_match(t) {
+        return true;
+    }
+    let toks = tokenize(t);
+    toks.len() <= 2 && c.speaker.is_none()
+}
+
 fn match_text_globally_in_live(
     raw_text: &str,
     ep_spk: &str,
     live: &LiveIndex,
     min_score: f64,
+    local_bounds: Option<(NaiveDateTime, NaiveDateTime)>,
 ) -> Option<(NaiveDateTime, NaiveDateTime, f64, usize)> {
     let raw_norm = normalize_text(raw_text);
     let stripped = strip_boilerplate_prefix(&raw_norm);
@@ -1621,11 +1700,24 @@ fn match_text_globally_in_live(
         return None;
     }
 
-    let mut top_cands: Vec<(usize, usize)> = cand_counts.into_iter().collect();
-    top_cands.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    top_cands.truncate(20);
+    let is_in_local = |l_idx: usize| -> bool {
+        local_bounds.is_some_and(|(lo, hi)| {
+            let dt = live.cues[l_idx].wall_dt;
+            dt >= lo && dt <= hi
+        })
+    };
 
-    let mut best: Option<(NaiveDateTime, NaiveDateTime, f64, usize)> = None;
+    let mut top_cands: Vec<(usize, usize)> = cand_counts.into_iter().collect();
+    top_cands.sort_by(|a, b| {
+        is_in_local(b.0)
+            .cmp(&is_in_local(a.0))
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    top_cands.truncate(32);
+
+    let mut best_local: Option<(NaiveDateTime, NaiveDateTime, f64, usize)> = None;
+    let mut best_any: Option<(NaiveDateTime, NaiveDateTime, f64, usize)> = None;
     for (l_idx, _) in top_cands {
         let (sc, has_conflict) = score_live_candidate(
             primary,
@@ -1638,12 +1730,15 @@ fn match_text_globally_in_live(
         );
         if !has_conflict && sc >= min_score {
             let lc = &live.cues[l_idx];
-            if best.is_none_or(|(_, _, b_sc, _)| sc > b_sc) {
-                best = Some((lc.wall_dt, lc.end_dt, sc, l_idx));
+            if is_in_local(l_idx) && best_local.is_none_or(|(_, _, b_sc, _)| sc > b_sc) {
+                best_local = Some((lc.wall_dt, lc.end_dt, sc, l_idx));
+            }
+            if best_any.is_none_or(|(_, _, b_sc, _)| sc > b_sc) {
+                best_any = Some((lc.wall_dt, lc.end_dt, sc, l_idx));
             }
         }
     }
-    best
+    best_local.or(best_any)
 }
 
 fn find_nearby_mute_gap(
@@ -1721,21 +1816,187 @@ fn extract_exclusive_spans_for_scene(
         return Vec::new();
     }
 
-    // 1. Global (non-monotonic, PA-inclusive) livestream match: single cues first, then
-    //    adjacent unmatched pairs (requiring both halves to share tokens with the live match
-    //    so a live cue never bleeds onto an adjacent exclusive/Diary Room cue).
-    let mut live_hits: Vec<Option<(NaiveDateTime, NaiveDateTime, f64)>> = vec![None; cues.len()];
-    for (i, ec) in cues.iter().enumerate() {
-        let ep_spk = ec.speaker.as_deref().unwrap_or("").to_lowercase();
-        if let Some((ws, we, sc, _)) =
-            match_text_globally_in_live(&ec.text, &ep_spk, ctx.live, ctx.cfg.exclusive_match_score)
-        {
-            live_hits[i] = Some((ws, we, sc));
+    let is_narr_flags: Vec<bool> = cues
+        .iter()
+        .enumerate()
+        .map(|(i, c)| is_narrator_like_cue(c, i.checked_sub(1).map(|p| cues[p])))
+        .collect();
+
+    // EPISODE_ONLY fast path: Pass 1 already confirmed no livestream match and Pass 2 placed it.
+    // Never run global live-carving on EPISODE_ONLY scenes; just trim narrator/PA edges and emit 1 span.
+    if scene.status == "EPISODE_ONLY" {
+        let mut lo = 0usize;
+        let mut hi = cues.len() - 1;
+        while lo <= hi && (is_narr_flags[lo] || is_pa_announcement_cue(cues[lo])) {
+            lo += 1;
+        }
+        while hi >= lo && (is_narr_flags[hi] || is_pa_announcement_cue(cues[hi])) {
+            if hi == 0 {
+                lo = 1;
+                break;
+            }
+            hi -= 1;
+        }
+        if lo > hi {
+            return Vec::new();
+        }
+        let slice = &cues[lo..=hi];
+        let ep_s = if lo == 0 {
+            scene.ep_start_sec
+        } else {
+            round3((slice[0].start - 0.25).max(cues[lo - 1].end).max(scene.ep_start_sec))
+        };
+        let ep_e = if hi + 1 == cues.len() {
+            scene.ep_end_sec
+        } else {
+            round3((slice.last().unwrap().end + 0.30).min(cues[hi + 1].start).min(scene.ep_end_sec))
+        };
+        let dur = round2(ep_e - ep_s);
+        let content_words: HashSet<String> = (lo..=hi)
+            .filter(|&k| !is_narr_flags[k])
+            .flat_map(|k| tokenize(&cues[k].text))
+            .filter(|w| !is_stop_content_word(w) && w.len() >= 3)
+            .collect();
+        if dur < ctx.cfg.min_exclusive_sec || content_words.len() < 5 {
+            return Vec::new();
+        }
+        let Some(mut dt) = scene
+            .insert_dt_iso
+            .as_deref()
+            .and_then(|s| parse_iso_dt(s).ok())
+        else {
+            return Vec::new();
+        };
+        while !used_stamps.insert(dt.format("%Y%m%d_%H%M%S").to_string()) {
+            dt += td_secs(1.0);
+        }
+        let has_real_bb = (lo..=hi).any(|k| {
+            !is_narr_flags[k]
+                && !is_pa_announcement_cue(cues[k])
+                && cues[k].is_big_brother
+                && tokenize(&cues[k].text).len() >= 4
+        });
+        let hm_mentions_bb = (lo..=hi).any(|k| {
+            !is_narr_flags[k]
+                && !cues[k].is_big_brother
+                && cues[k].text.to_lowercase().contains("big brother")
+        });
+        let kind = if scene.kind == "DIARY_ROOM" || has_real_bb || hm_mentions_bb {
+            "DIARY_ROOM".to_string()
+        } else {
+            scene.kind.clone()
+        };
+        let speakers: Vec<String> = slice
+            .iter()
+            .filter_map(|c| c.speaker.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let mut preview: String = (lo..=hi)
+            .filter(|&k| !is_narr_flags[k])
+            .take(2)
+            .map(|k| cues[k].text.as_str())
+            .collect::<Vec<_>>()
+            .join(" / ");
+        if preview.chars().count() > 105 {
+            let clipped: String = preview.chars().take(102).collect();
+            preview = format!("{}...", clipped.trim_end());
+        }
+        let target_name = format!(
+            "chunk_{}_{}_{:02}.mp4",
+            dt.format("%Y%m%d_%H%M%S"),
+            ctx.ep_id,
+            scene.scene_id
+        );
+        return vec![ExclusiveSpan {
+            ep_start_sec: ep_s,
+            ep_end_sec: ep_e,
+            ep_duration_sec: dur,
+            cue_count: slice.len(),
+            kind,
+            speakers,
+            preview,
+            insert_dt_iso: fmt_iso_ms(dt),
+            placement_reason: scene
+                .placement_reason
+                .clone()
+                .unwrap_or_else(|| "exclusive_scene".to_string()),
+            target_chunk_name: target_name,
+        }];
+    }
+
+    // Tight local livestream window for MATCHED_LIVE scenes (Pass 1 live span +/- 2 min)
+    let local_bounds: Option<(NaiveDateTime, NaiveDateTime)> = if let Some(ref m) = scene.matched
+        && let (Ok(ls), Ok(le)) = (parse_iso_dt(&m.live_start_iso), parse_iso_dt(&m.live_end_iso))
+    {
+        Some((ls - td_secs(120.0), le + td_secs(120.0)))
+    } else {
+        None
+    };
+
+    let in_local = |dt: NaiveDateTime| -> bool {
+        local_bounds.is_some_and(|(lo, hi)| dt >= lo && dt <= hi)
+    };
+
+    // 1a. Seed directly from Pass 1 matched_cue_spans so cues matched at 72..76% never leak back out
+    // Tuple: (wall_start, wall_end, score, live_cue_idx_or_usize_max)
+    let mut live_hits: Vec<Option<(NaiveDateTime, NaiveDateTime, f64, usize)>> =
+        vec![None; cues.len()];
+    let mut hit_is_verified: Vec<bool> = vec![false; cues.len()];
+    if let Some(ref m) = scene.matched {
+        for (sp_i, sp) in m.matched_cue_spans.iter().enumerate() {
+            let (Some(es), Some(ee)) = (sp.ep_start_sec, sp.ep_end_sec) else {
+                continue;
+            };
+            let (Ok(ws), Ok(we)) = (parse_iso_dt(&sp.wall_iso), parse_iso_dt(&sp.end_iso)) else {
+                continue;
+            };
+            let synth_idx = usize::MAX - sp_i;
+            for (i, ec) in cues.iter().enumerate() {
+                if ec.end >= es - 0.25 && ec.start <= ee + 0.25 {
+                    if live_hits[i].is_none_or(|(_, _, s, _)| sp.score > s) {
+                        live_hits[i] = Some((ws, we, sp.score, synth_idx));
+                    }
+                    hit_is_verified[i] = true;
+                }
+            }
         }
     }
 
+    // 1b. Single-cue global match (preferring local_bounds; never re-matching PA catchphrases)
+    for (i, ec) in cues.iter().enumerate() {
+        if live_hits[i].is_some() || is_narr_flags[i] || is_pa_announcement_cue(ec) {
+            continue;
+        }
+        let ep_spk = ec.speaker.as_deref().unwrap_or("").to_lowercase();
+        if let Some((ws, we, sc, l_idx)) = match_text_globally_in_live(
+            &ec.text,
+            &ep_spk,
+            ctx.live,
+            ctx.cfg.exclusive_match_score,
+            local_bounds,
+        ) {
+            let cw = tokenize(&ec.text)
+                .into_iter()
+                .filter(|w| !is_stop_content_word(w) && w.len() >= 3)
+                .collect::<HashSet<_>>()
+                .len();
+            live_hits[i] = Some((ws, we, sc, l_idx));
+            if in_local(ws) && (sc >= 84.0 || cw >= 3) {
+                hit_is_verified[i] = true;
+            }
+        }
+    }
+
+    // 1c. Adjacent unmatched pair match (both halves must share content tokens with the live hit)
     for i in 0..cues.len().saturating_sub(1) {
-        if live_hits[i].is_some() || live_hits[i + 1].is_some() {
+        if live_hits[i].is_some()
+            || live_hits[i + 1].is_some()
+            || is_narr_flags[i]
+            || is_narr_flags[i + 1]
+            || is_pa_announcement_cue(cues[i])
+            || is_pa_announcement_cue(cues[i + 1])
+        {
             continue;
         }
         let (ec, nxt) = (cues[i], cues[i + 1]);
@@ -1744,9 +2005,13 @@ fn extract_exclusive_spans_for_scene(
         }
         let ep_spk = ec.speaker.as_deref().unwrap_or("").to_lowercase();
         let comb = format!("{} {}", ec.text, nxt.text);
-        if let Some((ws, we, sc, l_idx)) =
-            match_text_globally_in_live(&comb, &ep_spk, ctx.live, ctx.cfg.exclusive_match_score)
-        {
+        if let Some((ws, we, sc, l_idx)) = match_text_globally_in_live(
+            &comb,
+            &ep_spk,
+            ctx.live,
+            ctx.cfg.exclusive_match_score,
+            local_bounds,
+        ) {
             let mut live_toks: HashSet<&str> = ctx.live.cues[l_idx]
                 .tokens
                 .iter()
@@ -1769,60 +2034,48 @@ fn extract_exclusive_spans_for_scene(
                 .iter()
                 .any(|t| !is_stop_content_word(t) && live_toks.contains(t.as_str()));
             if a_hits && b_hits {
-                live_hits[i] = Some((ws, we, sc));
-                live_hits[i + 1] = Some((ws, we, sc));
+                live_hits[i] = Some((ws, we, sc, l_idx));
+                live_hits[i + 1] = Some((ws, we, sc, l_idx));
+                if in_local(ws) {
+                    hit_is_verified[i] = true;
+                    hit_is_verified[i + 1] = true;
+                }
             }
         }
     }
 
-    let any_live_hit = live_hits.iter().any(Option::is_some);
-
-    // Fast path: 100% exclusive scene (zero global livestream matches)
-    if !any_live_hit {
-        let non_narr = cues.iter().filter(|c| !c.is_narrator).count();
-        let content_words: HashSet<String> = cues
-            .iter()
-            .filter(|c| !c.is_narrator)
-            .flat_map(|c| tokenize(&c.text))
-            .filter(|w| !is_stop_content_word(w) && w.len() >= 3)
-            .collect();
-        if scene.ep_duration_sec < ctx.cfg.min_exclusive_sec
-            || (non_narr < 2 && scene.kind != "DIARY_ROOM")
-            || content_words.len() < 6
-        {
-            return Vec::new();
+    // 1d. Corroboration guard:
+    //     Unverified hits (outside local_bounds, or weak local hits) must be corroborated by a
+    //     DIFFERENT live cue index (other_l_idx != l_idx) within 90s so 1c pair matches can't
+    //     corroborate themselves.
+    let snapshot: Vec<Option<(NaiveDateTime, f64, usize)>> = live_hits
+        .iter()
+        .map(|h| h.map(|(ws, _, sc, l_idx)| (ws, sc, l_idx)))
+        .collect();
+    for i in 0..live_hits.len() {
+        if hit_is_verified[i] {
+            continue;
         }
-        let Some(mut dt) = scene
-            .insert_dt_iso
-            .as_deref()
-            .and_then(|s| parse_iso_dt(s).ok())
-        else {
-            return Vec::new();
+        let Some((ws, _, sc, l_idx)) = live_hits[i] else {
+            continue;
         };
-        while !used_stamps.insert(dt.format("%Y%m%d_%H%M%S").to_string()) {
-            dt += td_secs(1.0);
+        let has_corroboration = sc >= 82.0
+            && snapshot.iter().enumerate().any(|(j, other)| {
+                j != i
+                    && other.is_some_and(|(ows, osc, ol_idx)| {
+                        ol_idx != l_idx && osc >= 82.0 && diff_secs(ows, ws).abs() <= 90.0
+                    })
+            });
+        let cw_count = tokenize(&cues[i].text)
+            .into_iter()
+            .filter(|w| !is_stop_content_word(w) && w.len() >= 3)
+            .collect::<HashSet<_>>()
+            .len();
+        if has_corroboration || (sc >= 92.0 && cw_count >= 6) {
+            hit_is_verified[i] = true;
+        } else {
+            live_hits[i] = None;
         }
-        let target_name = format!(
-            "chunk_{}_{}_{:02}.mp4",
-            dt.format("%Y%m%d_%H%M%S"),
-            ctx.ep_id,
-            scene.scene_id
-        );
-        return vec![ExclusiveSpan {
-            ep_start_sec: scene.ep_start_sec,
-            ep_end_sec: scene.ep_end_sec,
-            ep_duration_sec: scene.ep_duration_sec,
-            cue_count: cues.len(),
-            kind: scene.kind.clone(),
-            speakers: scene.speakers.clone(),
-            preview: scene.preview.clone(),
-            insert_dt_iso: fmt_iso_ms(dt),
-            placement_reason: scene
-                .placement_reason
-                .clone()
-                .unwrap_or_else(|| "exclusive_scene".to_string()),
-            target_chunk_name: target_name,
-        }];
     }
 
     // 2. Bridge narrow unmatched gaps between live-matched cues so montage scraps don't leak
@@ -1839,11 +2092,12 @@ fn extract_exclusive_spans_for_scene(
         }
         let mid = &cues[(a + 1)..b];
         let mid_dur = mid.last().unwrap().end - mid[0].start;
-        let non_narr = mid.iter().filter(|c| !c.is_narrator).count();
-        let mid_words: HashSet<String> = mid
-            .iter()
-            .filter(|c| !c.is_narrator)
-            .flat_map(|c| tokenize(&c.text))
+        let non_narr = ((a + 1)..b)
+            .filter(|&k| !is_narr_flags[k] && !is_pa_announcement_cue(cues[k]))
+            .count();
+        let mid_words: HashSet<String> = ((a + 1)..b)
+            .filter(|&k| !is_narr_flags[k] && !is_pa_announcement_cue(cues[k]))
+            .flat_map(|k| tokenize(&cues[k].text))
             .filter(|w| !is_stop_content_word(w) && w.len() >= 3)
             .collect();
         if mid_dur < ctx.cfg.min_exclusive_sec || non_narr < 2 || mid_words.len() < 5 {
@@ -1870,15 +2124,56 @@ fn extract_exclusive_spans_for_scene(
     }
 
     let mut spans: Vec<ExclusiveSpan> = Vec::new();
-    for (lo, hi) in raw_runs {
+    let mut last_local_ins_dt: Option<NaiveDateTime> = None;
+
+    for (orig_lo, orig_hi) in raw_runs {
+        // Trim leading/trailing narrator intros, PA game calls, and short game-shouting filler
+        let mut lo = orig_lo;
+        let mut hi = orig_hi;
+        while lo <= hi && is_edge_shout_or_filler(cues[lo], lo.checked_sub(1).map(|p| cues[p])) {
+            lo += 1;
+        }
+        while hi >= lo && is_edge_shout_or_filler(cues[hi], hi.checked_sub(1).map(|p| cues[p])) {
+            if hi == 0 {
+                lo = 1;
+                break;
+            }
+            hi -= 1;
+        }
+        if lo > hi {
+            continue;
+        }
+
         let slice = &cues[lo..=hi];
-        let non_narr = slice.iter().filter(|c| !c.is_narrator).count();
-        let words: HashSet<String> = slice
+        let hm_indices: Vec<usize> = (lo..=hi)
+            .filter(|&k| {
+                !is_narr_flags[k] && !cues[k].is_big_brother && !is_pa_announcement_cue(cues[k])
+            })
+            .collect();
+        let housemate_cues = hm_indices.len();
+        if housemate_cues == 0 {
+            continue;
+        }
+
+        let non_narr_indices: Vec<usize> = (lo..=hi)
+            .filter(|&k| !is_narr_flags[k] && !is_pa_announcement_cue(cues[k]))
+            .collect();
+        let words: HashSet<String> = non_narr_indices
             .iter()
-            .filter(|c| !c.is_narrator)
-            .flat_map(|c| tokenize(&c.text))
+            .flat_map(|&k| tokenize(&cues[k].text))
             .filter(|w| !is_stop_content_word(w) && w.len() >= 3)
             .collect();
+
+        let total_hm_words: usize = hm_indices
+            .iter()
+            .map(|&k| tokenize(&cues[k].text).len())
+            .sum();
+        let max_hm_words: usize = hm_indices
+            .iter()
+            .map(|&k| tokenize(&cues[k].text).len())
+            .max()
+            .unwrap_or(0);
+        let avg_hm_words = total_hm_words as f64 / housemate_cues.max(1) as f64;
 
         let min_s = if lo > 0 {
             cues[lo - 1].end
@@ -1898,21 +2193,38 @@ fn extract_exclusive_spans_for_scene(
         );
         let dur = round2(ep_e - ep_s);
 
+        let has_real_bb = (lo..=hi).any(|k| {
+            !is_narr_flags[k]
+                && !is_pa_announcement_cue(cues[k])
+                && cues[k].is_big_brother
+                && tokenize(&cues[k].text).len() >= 4
+        });
+        let hm_mentions_bb = hm_indices
+            .iter()
+            .any(|&k| cues[k].text.to_lowercase().contains("big brother"));
         let is_dr = scene.kind == "DIARY_ROOM"
-            || slice.iter().any(|c| {
-                c.is_big_brother || c.text.to_lowercase().contains("big brother")
-            });
-        let min_cues_needed = if is_dr { 1 } else { 2 };
-        if dur < ctx.cfg.min_exclusive_sec || non_narr < min_cues_needed || words.len() < 6 {
+            || (housemate_cues >= 1 && (has_real_bb || hm_mentions_bb));
+
+        if dur < ctx.cfg.min_exclusive_sec {
+            continue;
+        }
+        if is_dr {
+            if words.len() < 6 {
+                continue;
+            }
+        } else if housemate_cues < 2
+            || words.len() < 8
+            || (avg_hm_words < 4.5 && max_hm_words < 8)
+        {
             continue;
         }
 
-        // Anchor to adjacent live-matched cues right before/after this exclusive run
-        let prev_live = (0..lo).rev().find_map(|k| live_hits[k]);
-        let next_live = ((hi + 1)..cues.len()).find_map(|k| live_hits[k]);
+        // Anchor to adjacent verified live-matched cues right before/after this exclusive run
+        let prev_live = (0..orig_lo).rev().find_map(|k| live_hits[k]);
+        let next_live = ((orig_hi + 1)..cues.len()).find_map(|k| live_hits[k]);
 
         let (mut ins_dt, reason) = match (prev_live, next_live) {
-            (Some((_, p_end, _)), Some((n_start, _, _)))
+            (Some((_, p_end, _, _)), Some((n_start, _, _, _)))
                 if (-5.0..=600.0).contains(&diff_secs(n_start, p_end)) =>
             {
                 let target = (p_end + td_secs(1.0)).min(n_start);
@@ -1928,7 +2240,7 @@ fn extract_exclusive_spans_for_scene(
                     (target, "mid_scene_anchor".to_string())
                 }
             }
-            (Some((_, p_end, _)), _) => {
+            (Some((_, p_end, _, _)), _) => {
                 let target = p_end + td_secs(1.0);
                 if let Some((g_dt, src)) = find_nearby_mute_gap(
                     mute_gaps,
@@ -1942,7 +2254,7 @@ fn extract_exclusive_spans_for_scene(
                     (target, "after_live_cue".to_string())
                 }
             }
-            (_, Some((n_start, _, _))) => {
+            (_, Some((n_start, _, _, _))) => {
                 let target = n_start - td_secs(dur + 1.0);
                 if let Some((g_dt, src)) = find_nearby_mute_gap(
                     mute_gaps,
@@ -1974,6 +2286,16 @@ fn extract_exclusive_spans_for_scene(
             }
         };
 
+        // Keep multiple local spans from the same MATCHED_LIVE scene monotonic in time
+        if in_local(ins_dt) {
+            if let Some(prev_dt) = last_local_ins_dt
+                && ins_dt < prev_dt
+            {
+                ins_dt = prev_dt + td_secs(1.0);
+            }
+            last_local_ins_dt = Some(ins_dt);
+        }
+
         while !used_stamps.insert(ins_dt.format("%Y%m%d_%H%M%S").to_string()) {
             ins_dt += td_secs(1.0);
         }
@@ -1984,11 +2306,10 @@ fn extract_exclusive_spans_for_scene(
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
-        let mut preview: String = slice
-            .iter()
-            .filter(|c| !c.is_narrator)
+        let mut preview: String = (lo..=hi)
+            .filter(|&k| !is_narr_flags[k])
             .take(2)
-            .map(|c| c.text.as_str())
+            .map(|k| cues[k].text.as_str())
             .collect::<Vec<_>>()
             .join(" / ");
         if preview.chars().count() > 105 {

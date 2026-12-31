@@ -324,7 +324,7 @@ fn boilerplate_anchor_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)^(?:this is big brother|housemates|all housemates to the \w+|thank you(?:,?\s*big brother)?|that is all|please leave the big brother house|it'?s time to go)$",
+            r"(?i)^(?:this is big brother|it'?s big brother|housemates|all housemates to the \w+|thank you(?:,?\s*big brother)?|that is all|please leave the big brother house|it'?s time to go)$",
         )
         .unwrap()
     })
@@ -521,4 +521,127 @@ pub fn parse_srt_file(srt_path: &Path) -> Result<Vec<(f64, f64, String)>> {
         }
     }
     Ok(out)
+}
+
+fn parse_kept_segments_json(json_path: &Path) -> Option<Vec<(f64, f64)>> {
+    if !json_path.is_file() {
+        return None;
+    }
+    let raw = fs::read_to_string(json_path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let arr = val.get("kept_segments")?.as_array()?;
+    let mut segs: Vec<(f64, f64)> = arr
+        .iter()
+        .filter_map(|item| {
+            let pair = item.as_array()?;
+            if pair.len() != 2 {
+                return None;
+            }
+            let s = pair[0].as_f64()?;
+            let e = pair[1].as_f64()?;
+            (s.is_finite() && e.is_finite() && e > s).then_some((s.max(0.0), e))
+        })
+        .collect();
+    if segs.is_empty() {
+        return None;
+    }
+    segs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    Some(segs)
+}
+
+/// Loads `kept_segments` for a partially trimmed livestream chunk from its sidecar JSON
+/// or sibling `ad_trim/`, `trim/`, `actor_trim/` archive JSONs.
+pub fn load_chunk_kept_segments(mp4_path: &Path) -> Vec<(f64, f64)> {
+    if let Some(segs) = parse_kept_segments_json(&mp4_path.with_extension("json")) {
+        return segs;
+    }
+    let Some(parent) = mp4_path.parent() else {
+        return Vec::new();
+    };
+    let Some(stem) = mp4_path.file_stem().and_then(|s| s.to_str()) else {
+        return Vec::new();
+    };
+    let json_name = format!("{stem}.json");
+    for sub in ["ad_trim", "trim", "actor_trim"] {
+        if let Some(segs) = parse_kept_segments_json(&parent.join(sub).join(&json_name)) {
+            return segs;
+        }
+    }
+    Vec::new()
+}
+
+/// Maps a timestamp on a trimmed chunk's media timeline (`[0, duration_sec]`) back to the
+/// original untrimmed chunk offset (seconds from the chunk filename's `start_dt`).
+pub fn trimmed_to_orig_sec(trimmed_sec: f64, kept_segments: &[(f64, f64)], is_end: bool) -> f64 {
+    if kept_segments.is_empty() {
+        return trimmed_sec.max(0.0);
+    }
+    let t = trimmed_sec.max(0.0);
+    let mut cursor = 0.0_f64;
+    for (idx, &(ks, ke)) in kept_segments.iter().enumerate() {
+        let len = (ke - ks).max(0.0);
+        if len <= 0.0 {
+            continue;
+        }
+        let seg_end = cursor + len;
+        let is_last = idx + 1 == kept_segments.len();
+        let inside = if is_end {
+            t <= seg_end + 1e-6 || is_last
+        } else {
+            t < seg_end - 1e-6 || is_last
+        };
+        if inside {
+            let local = (t - cursor).clamp(0.0, len);
+            return ks + local;
+        }
+        cursor = seg_end;
+    }
+    kept_segments.last().map_or(t, |&(_, ke)| ke)
+}
+
+/// Maps a wall-clock window `[wall_s, wall_e]` onto the trimmed chunk's local media timeline
+/// `[0, duration_sec]`. Returns 0, 1, or more `(trimmed_start, trimmed_end)` overlap spans.
+pub fn wall_span_to_trimmed_spans(
+    wall_s: NaiveDateTime,
+    wall_e: NaiveDateTime,
+    chunk_start_dt: NaiveDateTime,
+    duration_sec: f64,
+    kept_segments: &[(f64, f64)],
+) -> Vec<(f64, f64)> {
+    if wall_e <= wall_s || duration_sec <= 0.0 {
+        return Vec::new();
+    }
+    let rel_orig_s = diff_secs(wall_s, chunk_start_dt);
+    let rel_orig_e = diff_secs(wall_e, chunk_start_dt);
+    if kept_segments.is_empty() {
+        let a = rel_orig_s.max(0.0);
+        let b = rel_orig_e.min(duration_sec);
+        return if b > a { vec![(a, b)] } else { Vec::new() };
+    }
+
+    let mut out: Vec<(f64, f64)> = Vec::new();
+    let mut cursor = 0.0_f64;
+    for &(ks, ke) in kept_segments {
+        let len = (ke - ks).max(0.0);
+        if len <= 0.0 {
+            continue;
+        }
+        let ov_s = rel_orig_s.max(ks);
+        let ov_e = rel_orig_e.min(ke);
+        if ov_e > ov_s {
+            let ts = (cursor + (ov_s - ks)).clamp(0.0, duration_sec);
+            let te = (cursor + (ov_e - ks)).clamp(0.0, duration_sec);
+            if te > ts {
+                if let Some(last) = out.last_mut()
+                    && (ts - last.1).abs() <= 1e-6
+                {
+                    last.1 = last.1.max(te);
+                } else {
+                    out.push((ts, te));
+                }
+            }
+        }
+        cursor += len;
+    }
+    out
 }

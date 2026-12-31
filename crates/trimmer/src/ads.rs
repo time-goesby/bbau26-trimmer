@@ -24,6 +24,8 @@ pub const AD_BLACK_MAX_EXTEND_SECONDS: f64 = 8.0;
 pub const AD_BLACK_BRIDGE_SECONDS: f64 = 1.8;
 pub const AD_BLACK_MEAN_THRESHOLD: f64 = 8.0;
 pub const AD_BLACK_P95_THRESHOLD: f64 = 18.0;
+pub const AD_BLACK_TOP_SKIP_ROWS: usize = 12;
+pub const AD_BLACK_BOTTOM_SKIP_ROWS: usize = 6;
 pub const AD_TRIM_POST_BLACK_FREEZE: bool = true;
 pub const AD_FROZEN_MAX_EXTEND_SECONDS: f64 = 2.5;
 pub const AD_FROZEN_MIN_SECONDS: f64 = 0.75;
@@ -383,11 +385,14 @@ fn decode_rgb_4fps(mp4_path: &Path, start_sec: f64, dur_sec: f64) -> Vec<u8> {
 }
 
 fn frame_is_black(frame: &[u8]) -> bool {
-    // Ignore top 12 rows (sponsor watermark & channel bug)
-    let roi = &frame[12 * FILLER_CAM_W * 3..];
-    if roi.is_empty() {
+    // Ignore top 12 rows (top-right channel bug) and bottom 6 rows
+    // (bottom-left promo text + bottom-right burned-in date/time clock)
+    let start = AD_BLACK_TOP_SKIP_ROWS * FILLER_CAM_W * 3;
+    let end = ((FILLER_CAM_H - AD_BLACK_BOTTOM_SKIP_ROWS) * FILLER_CAM_W * 3).min(frame.len());
+    if end <= start {
         return false;
     }
+    let roi = &frame[start..end];
     let sum: u64 = roi.iter().map(|&b| b as u64).sum();
     let mean = sum as f64 / roi.len() as f64;
     if mean >= AD_BLACK_MEAN_THRESHOLD {
@@ -650,4 +655,25 @@ pub fn expand_ad_intervals_over_black_frames(
     }
 
     expanded
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_is_black_ignores_top_logo_and_bottom_clock_overlays() {
+        let mut frame = vec![0u8; FILLER_CAM_FRAME_BYTES];
+        // Bright white top-right bug (rows 0..12) and bottom overlays (rows 30..36)
+        for row in (0..AD_BLACK_TOP_SKIP_ROWS).chain((FILLER_CAM_H - AD_BLACK_BOTTOM_SKIP_ROWS)..FILLER_CAM_H) {
+            let row_start = row * FILLER_CAM_W * 3;
+            frame[row_start..row_start + FILLER_CAM_W * 3].fill(255);
+        }
+        assert!(frame_is_black(&frame));
+
+        // Bright pixels inside the center band (rows 12..30) must reject as non-black
+        let mid_start = 18 * FILLER_CAM_W * 3;
+        frame[mid_start..mid_start + FILLER_CAM_W * 3].fill(200);
+        assert!(!frame_is_black(&frame));
+    }
 }

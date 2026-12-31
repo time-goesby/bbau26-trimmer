@@ -10,8 +10,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     AlignmentPlan, LiveChunkInfo, MuteGap, diff_secs, episode_scene_chunk_re, ext_chunk_re,
-    fmt_hms, fmt_iso_sec, fmt_sec_compact, normalize_ep_id, parse_chunk_dt_safe, parse_iso_dt,
-    parse_srt_file, probe_duration_safe, td_secs,
+    fmt_hms, fmt_iso_sec, fmt_sec_compact, load_chunk_kept_segments, normalize_ep_id,
+    parse_chunk_dt_safe, parse_iso_dt, parse_srt_file, probe_duration_safe, td_secs,
+    trimmed_to_orig_sec, wall_span_to_trimmed_spans,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -167,12 +168,14 @@ pub fn collect_livestream_chunks_with_probe(
             if dur <= 0.0 {
                 continue;
             }
+            let kept = load_chunk_kept_segments(&p);
+            let orig_end_sec = kept.last().map_or(dur, |&(_, ke)| ke);
             seen.insert(name.clone());
             infos.push(LiveChunkInfo {
                 name,
                 path: p,
                 start_dt: c_dt,
-                end_dt: c_dt + td_secs(dur),
+                end_dt: c_dt + td_secs(orig_end_sec),
                 duration_sec: dur,
             });
         }
@@ -264,7 +267,16 @@ pub fn collect_mute_gaps(
     let mut raw_prod_mutes: Vec<(NaiveDateTime, NaiveDateTime)> = live_chunks
         .iter()
         .filter(|ch| is_prod_mute_chunk(&ch.path))
-        .map(|ch| (ch.start_dt, ch.end_dt))
+        .map(|ch| {
+            let kept = load_chunk_kept_segments(&ch.path);
+            let ms = kept
+                .first()
+                .map_or(ch.start_dt, |&(ks, _)| ch.start_dt + td_secs(ks));
+            let me = kept
+                .last()
+                .map_or(ch.end_dt, |&(_, ke)| ch.start_dt + td_secs(ke));
+            (ms, me)
+        })
         .collect();
     raw_prod_mutes.sort_by_key(|x| x.0);
     for (ms, me) in raw_prod_mutes {
@@ -289,15 +301,19 @@ pub fn collect_mute_gaps(
     // 3. Timeline gaps between surviving livestream chunks
     for pair in live_chunks.windows(2) {
         let (a, b) = (&pair[0], &pair[1]);
-        let delta = diff_secs(b.start_dt, a.end_dt);
+        let b_kept = load_chunk_kept_segments(&b.path);
+        let b_wall_start = b_kept
+            .first()
+            .map_or(b.start_dt, |&(ks, _)| b.start_dt + td_secs(ks));
+        let delta = diff_secs(b_wall_start, a.end_dt);
         if delta >= min_gap_sec {
             let already_covered = gaps.iter().any(|g| {
-                g.start_dt <= a.end_dt + td_secs(20.0) && g.end_dt >= b.start_dt - td_secs(20.0)
+                g.start_dt <= a.end_dt + td_secs(20.0) && g.end_dt >= b_wall_start - td_secs(20.0)
             });
             if !already_covered {
                 gaps.push(MuteGap {
                     start_dt: a.end_dt,
-                    end_dt: b.start_dt,
+                    end_dt: b_wall_start,
                     duration_sec: delta,
                     source: "segments_gap".to_string(),
                     claimed: false,
@@ -562,15 +578,21 @@ pub fn export_unseen_only_with_probe(
                 (0.0, ch.duration_sec)
             };
 
+            let kept = load_chunk_kept_segments(&ch.path);
             let mut sub_spans: Vec<(f64, f64)> = Vec::new();
             for ex in &ex_windows {
-                let ov_s = (ch.start_dt + td_secs(s_val)).max(ex.start);
-                let ov_e = (ch.start_dt + td_secs(e_val)).min(ex.end);
-                if ov_e > ov_s {
-                    sub_spans.push((
-                        diff_secs(ov_s, ch.start_dt),
-                        diff_secs(ov_e, ch.start_dt),
-                    ));
+                for (ts, te) in wall_span_to_trimmed_spans(
+                    ex.start,
+                    ex.end,
+                    ch.start_dt,
+                    ch.duration_sec,
+                    &kept,
+                ) {
+                    let ov_s = ts.max(s_val);
+                    let ov_e = te.min(e_val);
+                    if ov_e > ov_s {
+                        sub_spans.push((ov_s, ov_e));
+                    }
                 }
             }
 
@@ -659,13 +681,16 @@ pub fn export_unseen_only_with_probe(
     let mut prev_end: Option<NaiveDateTime> = None;
 
     for ch in live_chunks {
+        let kept = load_chunk_kept_segments(&ch.path);
         let mut sub_spans = Vec::new();
         for ex in &ex_windows {
-            let ov_s = ch.start_dt.max(ex.start);
-            let ov_e = ch.end_dt.min(ex.end);
-            if ov_e > ov_s {
-                sub_spans.push((diff_secs(ov_s, ch.start_dt), diff_secs(ov_e, ch.start_dt)));
-            }
+            sub_spans.extend(wall_span_to_trimmed_spans(
+                ex.start,
+                ex.end,
+                ch.start_dt,
+                ch.duration_sec,
+                &kept,
+            ));
         }
         let merged_ex = merge_intervals(&sub_spans, 0.5);
         aired_sec += merged_ex.iter().map(|(a, b)| b - a).sum::<f64>();
@@ -683,7 +708,7 @@ pub fn export_unseen_only_with_probe(
         }
 
         for (ks, ke) in kept_here {
-            let sl_start_dt = ch.start_dt + td_secs(ks);
+            let sl_start_dt = ch.start_dt + td_secs(trimmed_to_orig_sec(ks, &kept, false));
             if prev_end.is_none_or(|pe| diff_secs(sl_start_dt, pe) > 90.0) {
                 block_idx += 1;
                 out_lines.push(format!(
@@ -700,7 +725,7 @@ pub fn export_unseen_only_with_probe(
             ));
             unseen_sec += ke - ks;
             slice_count += 1;
-            prev_end = Some(ch.start_dt + td_secs(ke));
+            prev_end = Some(ch.start_dt + td_secs(trimmed_to_orig_sec(ke, &kept, true)));
         }
     }
 
